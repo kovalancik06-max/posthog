@@ -1085,7 +1085,7 @@ export const taxonomicFilterLogic = kea<taxonomicFilterLogicType>([
                         type: TaxonomicFilterGroupType.DataWarehouseMaterializedViews,
                         logic: dataWarehouseSettingsSceneLogic,
                         value: 'materializedViews',
-                        valueLoading: 'databaseLoading',
+                        valueLoading: 'materializedViewsLoading',
                         getName: (table: DatabaseSchemaTable) => table.name,
                         getValue: (table: DatabaseSchemaTable) => table.name,
                         getPopoverHeader: () => 'Materialized view',

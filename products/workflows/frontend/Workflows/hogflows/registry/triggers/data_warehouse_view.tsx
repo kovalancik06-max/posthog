@@ -37,7 +37,7 @@ function StepTriggerConfigurationDataWarehouseView({ node }: { node: any }): JSX
     const { actionValidationErrorsById } = useValues(workflowLogic)
     const { dataWarehouseTables, dataWarehouseTablesMap, views, databaseLoading } = useValues(databaseTableListLogic)
     const { loadDatabase, ensureAllTableFields } = useActions(databaseTableListLogic)
-    const { dataWarehouseSavedQueryMapById } = useValues(dataWarehouseViewsLogic)
+    const { dataWarehouseSavedQueryMapById, dataWarehouseSavedQueriesLoading } = useValues(dataWarehouseViewsLogic)
 
     useEffect(() => {
         // The list isn't loaded automatically on mount, so kick it off when the panel opens.
@@ -57,7 +57,11 @@ function StepTriggerConfigurationDataWarehouseView({ node }: { node: any }): JSX
 
     // Only a materialized view writes rows on a schedule, so a plain view has nothing to trigger on.
     const materializedViews = views.filter((view) => dataWarehouseSavedQueryMapById[view.id]?.is_materialized)
-    const hasNoViews = !databaseLoading && materializedViews.length === 0
+    // The list needs both logics: the names come from the database schema and the materialized flag
+    // from the saved queries. Waiting on only one of them claims the project has no views while the
+    // other is still in flight.
+    const loading = databaseLoading || dataWarehouseSavedQueriesLoading
+    const hasNoViews = !loading && materializedViews.length === 0
 
     const viewOptions = materializedViews.map((view) => {
         const incremental = dataWarehouseSavedQueryMapById[view.id]?.is_incremental
@@ -103,7 +107,7 @@ function StepTriggerConfigurationDataWarehouseView({ node }: { node: any }): JSX
                 <LemonSelect
                     options={viewOptions}
                     value={selectedTableName}
-                    loading={databaseLoading}
+                    loading={loading}
                     disabledReason={hasNoViews ? 'Materialize a view first' : undefined}
                     onChange={(tableName) => updateTriggerConfig(tableName, properties)}
                     placeholder="Select a materialized view"
