@@ -11,14 +11,11 @@ from posthog.schema import (
 
 from posthog.exceptions_capture import capture_exception
 
-from products.warehouse_sources.backend.temporal.data_imports.pipelines.pipeline.typings import (
-    SourceInputs,
-    SourceResponse,
-)
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.base import FieldType, SimpleSource
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.mixins import ValidateDatabaseHostMixin
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.registry import SourceRegistry
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.schema import SourceSchema
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.typings import SourceInputs, SourceResponse
 from products.warehouse_sources.backend.temporal.data_imports.sources.generated_configs.mongodb import (
     MongoDBSourceConfig,
 )
@@ -159,7 +156,14 @@ class MongoDBSource(SimpleSource[MongoDBSourceConfig], ValidateDatabaseHostMixin
         # resolver PostHog's worker queries, unrelated to the user's cluster hostname — so Temporal
         # retrying the whole activity is self-recovering. Match dnspython's fixed message prefix,
         # not the variable timeout duration or nameserver address it's followed by.
-        return {"The resolution lifetime expired"}
+        #
+        # pymongo also raises a bare AutoReconnect("<address>: connection pool paused ...") when a
+        # connection checkout finds the pool not yet READY after an earlier network blip — the
+        # pool's background monitor clears this on its own once it reconnects, so it's distinct
+        # from the persistent "Topology Description:" server-selection failures above. Match the
+        # fixed "connection pool paused" phrase pymongo always uses for this state, not the
+        # surrounding host/timeout values.
+        return {"The resolution lifetime expired", "connection pool paused"}
 
     def get_schemas(
         self,
@@ -310,7 +314,9 @@ class MongoDBSource(SimpleSource[MongoDBSourceConfig], ValidateDatabaseHostMixin
                     SourceFieldInputConfig(
                         name="connection_string",
                         label="Connection String",
-                        type=SourceFieldInputConfigType.TEXT,
+                        # The connection string is this source's only credential, so `password` keeps
+                        # it editable on update for rotation.
+                        type=SourceFieldInputConfigType.PASSWORD,
                         required=True,
                         placeholder="mongodb://username:password@host:port/database?authSource=admin&tls=true",
                         secret=True,

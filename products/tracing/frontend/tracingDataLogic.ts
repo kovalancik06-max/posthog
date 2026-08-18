@@ -206,6 +206,9 @@ export interface tracingDataLogicActions {
         flags: string[]
         variants: Record<string, boolean | string>
     } // featureFlagLogic
+    refreshDeferredFilters: () => {
+        value: true
+    } // tracingFiltersLogic
     setChartType: (chartType: import('./tracingFiltersLogic').TracingChartType) => {
         chartType: import('./tracingFiltersLogic').TracingChartType
     } // tracingFiltersLogic
@@ -215,8 +218,12 @@ export interface tracingDataLogicActions {
     setDateRange: (dateRange: DateRange) => {
         dateRange: DateRange
     } // tracingFiltersLogic
-    setFilterGroup: (filterGroup: UniversalFiltersGroup) => {
+    setFilterGroup: (
+        filterGroup: UniversalFiltersGroup,
+        skipQuery?: boolean | undefined
+    ) => {
         filterGroup: UniversalFiltersGroup
+        skipQuery: boolean
     } // tracingFiltersLogic
     setFilters: (filters: Partial<TracingFilters>) => {
         filters: Partial<TracingFilters>
@@ -658,6 +665,7 @@ export const tracingDataLogic = kea<tracingDataLogicType>([
                 'setComparison',
                 'updateComparisonWindows',
                 'setFilters',
+                'refreshDeferredFilters',
             ],
             featureFlagLogic,
             ['setFeatureFlags'],
@@ -757,10 +765,12 @@ export const tracingDataLogic = kea<tracingDataLogicType>([
             {
                 fetchSpans: () => true,
                 fetchSpansSuccess: () => false,
-                fetchSpansFailure: () => false,
+                // A superseded query is aborted by the newer one that already re-set loading true;
+                // keep loading so the list holds its spinner instead of flashing "No spans found".
+                fetchSpansFailure: (state, { error }) => (isUserInitiatedError(error) ? state : false),
                 fetchNextPage: () => true,
                 fetchNextPageSuccess: () => false,
-                fetchNextPageFailure: () => false,
+                fetchNextPageFailure: (state, { error }) => (isUserInitiatedError(error) ? state : false),
             },
         ],
         sparklineLoading: [
@@ -792,7 +802,7 @@ export const tracingDataLogic = kea<tracingDataLogicType>([
             {
                 fetchAggregation: () => true,
                 fetchAggregationSuccess: () => false,
-                fetchAggregationFailure: () => false,
+                fetchAggregationFailure: (state, { error }) => (isUserInitiatedError(error) ? state : false),
             },
         ],
         spanTreeLoading: [
@@ -1395,7 +1405,14 @@ export const tracingDataLogic = kea<tracingDataLogicType>([
         },
         setDateRange: () => actions.handleFilterChange('date_range'),
         setServiceNames: () => actions.handleFilterChange('service_names'),
-        setFilterGroup: () => actions.handleFilterChange('filter_group'),
+        // skipQuery: the trace drawer's attribute buttons update the filter chips immediately but
+        // queue the actual re-query for when the drawer closes — see refreshDeferredFilters.
+        setFilterGroup: ({ skipQuery }) => {
+            if (!skipQuery) {
+                actions.handleFilterChange('filter_group')
+            }
+        },
+        refreshDeferredFilters: () => actions.handleFilterChange('filter_group'),
         setSort: ({ orderBy, orderDirection }) =>
             actions.handleFilterChange('sort', { column: orderBy, direction: orderDirection }),
         setViewMode: ({ viewMode }) => actions.handleFilterChange('view_mode', { mode: viewMode }),
