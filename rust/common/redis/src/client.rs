@@ -50,7 +50,33 @@ pub struct SelfHealingConnection {
 fn is_connection_error(e: &RedisError) -> bool {
     // Timeouts count: a half-dead socket (e.g. a proxied connection whose
     // backend vanished) surfaces as response timeouts, never as a drop.
-    e.is_connection_dropped() || e.is_io_error() || e.is_timeout()
+    // ReadOnly counts too: after a failover the old primary can stay alive as
+    // a replica, and only a redial (re-resolving the primary endpoint) heals
+    // the writes.
+    e.is_connection_dropped()
+        || e.is_io_error()
+        || e.is_timeout()
+        || e.kind() == redis::ErrorKind::ReadOnly
+}
+
+/// Server errors cross the `ConnectionLike` boundary as `Ok(Value::ServerError)`
+/// — `query_async` extracts them into `Err` only above this layer — so a
+/// demoted-primary's READONLY reply must be detected in the raw value.
+fn value_has_readonly_error(value: &Value) -> bool {
+    match value {
+        Value::ServerError(err) => err.code() == "READONLY",
+        Value::Array(items) | Value::Set(items) => items.iter().any(value_has_readonly_error),
+        Value::Map(pairs) => pairs
+            .iter()
+            .any(|(k, v)| value_has_readonly_error(k) || value_has_readonly_error(v)),
+        Value::Attribute { data, attributes } => {
+            value_has_readonly_error(data)
+                || attributes
+                    .iter()
+                    .any(|(k, v)| value_has_readonly_error(k) || value_has_readonly_error(v))
+        }
+        _ => false,
+    }
 }
 
 /// Connection slot state shared by all clones of a [`SelfHealingConnection`].
@@ -139,17 +165,19 @@ impl SelfHealingConnection {
         Ok((conn, generation))
     }
 
-    async fn run<T, F, Fut>(&self, call: F) -> RedisResult<T>
+    async fn run<T, F, Fut>(&self, call: F, has_role_error: fn(&T) -> bool) -> RedisResult<T>
     where
         F: FnOnce(MultiplexedConnection) -> Fut,
         Fut: std::future::Future<Output = RedisResult<T>>,
     {
         let (conn, generation) = self.current().await?;
         let result = call(conn).await;
-        if let Err(e) = &result {
-            if is_connection_error(e) {
-                self.slot.lock().unwrap().invalidate(generation);
-            }
+        let stale = match &result {
+            Err(e) => is_connection_error(e),
+            Ok(value) => has_role_error(value),
+        };
+        if stale {
+            self.slot.lock().unwrap().invalidate(generation);
         }
         result
     }
@@ -157,7 +185,10 @@ impl SelfHealingConnection {
 
 impl ConnectionLike for SelfHealingConnection {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-        Box::pin(self.run(move |mut conn| async move { conn.req_packed_command(cmd).await }))
+        Box::pin(self.run(
+            move |mut conn| async move { conn.req_packed_command(cmd).await },
+            value_has_readonly_error,
+        ))
     }
 
     fn req_packed_commands<'a>(
@@ -166,11 +197,10 @@ impl ConnectionLike for SelfHealingConnection {
         offset: usize,
         count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
-        Box::pin(
-            self.run(
-                move |mut conn| async move { conn.req_packed_commands(cmd, offset, count).await },
-            ),
-        )
+        Box::pin(self.run(
+            move |mut conn| async move { conn.req_packed_commands(cmd, offset, count).await },
+            |values| values.iter().any(value_has_readonly_error),
+        ))
     }
 
     fn get_db(&self) -> i64 {
@@ -1009,6 +1039,36 @@ mod tests {
             let mut slot = DialSlot::new("a");
             slot.invalidate(0);
             assert!(matches!(slot.acquire(), Acquire::Dial));
+        }
+
+        // Failover can demote a still-live node to a replica; READONLY replies
+        // must trigger a redial or writes fail forever.
+        #[test]
+        fn readonly_counts_as_connection_error() {
+            let readonly = RedisError::from((redis::ErrorKind::ReadOnly, "READONLY"));
+            assert!(is_connection_error(&readonly));
+            let app_error = RedisError::from((redis::ErrorKind::TypeError, "WRONGTYPE"));
+            assert!(!is_connection_error(&app_error));
+        }
+
+        // Server errors cross ConnectionLike as Ok(Value::ServerError), not
+        // Err, so READONLY must also be detected in raw values — including
+        // nested inside pipeline (array) replies.
+        #[test]
+        fn readonly_server_error_value_is_detected() {
+            let readonly = redis::parse_redis_value(
+                b"-READONLY You can't write against a read only replica.\r\n",
+            )
+            .unwrap();
+            assert!(matches!(readonly, Value::ServerError(_)));
+            assert!(value_has_readonly_error(&readonly));
+
+            let nested = Value::Array(vec![Value::Okay, readonly]);
+            assert!(value_has_readonly_error(&nested));
+
+            let app_error = redis::parse_redis_value(b"-WRONGTYPE nope\r\n").unwrap();
+            assert!(!value_has_readonly_error(&app_error));
+            assert!(!value_has_readonly_error(&Value::Okay));
         }
     }
 
