@@ -1,6 +1,7 @@
 use async_trait::async_trait;
-use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, RedisError};
+use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::{AsyncCommands, Cmd, RedisError, RedisFuture, RedisResult, Value};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::warn;
 
@@ -13,10 +14,154 @@ const ERR_RAWBYTES_SET: &str =
     "RawBytes format not supported in set_with_format, use set_raw_bytes instead";
 
 #[derive(Clone)]
-pub struct RedisClient {
-    connection: MultiplexedConnection,
+pub struct RedisClient<C = MultiplexedConnection> {
+    connection: C,
     compression: CompressionConfig,
     format: RedisValueFormat,
+}
+
+/// `RedisClient` backed by [`SelfHealingConnection`], which re-establishes its
+/// connection after it breaks — e.g. an ElastiCache failover or node
+/// replacement. The default `MultiplexedConnection` never reconnects: once its
+/// TCP session dies, every command fails with "broken pipe" until the process
+/// restarts. Commands issued while the connection is down still fail, so
+/// fail-open callers behave the same as with the default client during an
+/// outage — they just recover afterwards.
+pub type SelfHealingRedisClient = RedisClient<SelfHealingConnection>;
+
+/// A `ConnectionLike` that lazily redials its `MultiplexedConnection` after a
+/// connection-level failure. Each command clones the current connection; when
+/// a command fails with a dropped/IO/timeout error the shared slot is cleared,
+/// and the next command dials a fresh connection (bounded by the configured
+/// connection timeout). Concurrent commands may race to redial — the extra
+/// connection is dropped, which is harmless. Same drop-and-rebuild approach as
+/// `common_limiters::custom_key_source`, packaged as a connection so the whole
+/// `Client` surface gets it.
+#[derive(Clone)]
+pub struct SelfHealingConnection {
+    client: redis::Client,
+    config: redis::AsyncConnectionConfig,
+    db: i64,
+    connection: Arc<Mutex<Option<MultiplexedConnection>>>,
+}
+
+fn is_connection_error(e: &RedisError) -> bool {
+    // Timeouts count: a half-dead socket (e.g. a proxied connection whose
+    // backend vanished) surfaces as response timeouts, never as a drop.
+    e.is_connection_dropped() || e.is_io_error() || e.is_timeout()
+}
+
+impl SelfHealingConnection {
+    async fn current(&self) -> RedisResult<MultiplexedConnection> {
+        if let Some(conn) = self.connection.lock().unwrap().clone() {
+            return Ok(conn);
+        }
+        // Dial without holding the lock; losers of a redial race are dropped.
+        let conn = self
+            .client
+            .get_multiplexed_async_connection_with_config(&self.config)
+            .await?;
+        *self.connection.lock().unwrap() = Some(conn.clone());
+        Ok(conn)
+    }
+
+    fn invalidate(&self) {
+        self.connection.lock().unwrap().take();
+    }
+
+    async fn run<T, F, Fut>(&self, call: F) -> RedisResult<T>
+    where
+        F: FnOnce(MultiplexedConnection) -> Fut,
+        Fut: std::future::Future<Output = RedisResult<T>>,
+    {
+        let conn = self.current().await?;
+        let result = call(conn).await;
+        if let Err(e) = &result {
+            if is_connection_error(e) {
+                self.invalidate();
+            }
+        }
+        result
+    }
+}
+
+impl ConnectionLike for SelfHealingConnection {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+        Box::pin(self.run(move |mut conn| async move { conn.req_packed_command(cmd).await }))
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>> {
+        Box::pin(
+            self.run(
+                move |mut conn| async move { conn.req_packed_commands(cmd, offset, count).await },
+            ),
+        )
+    }
+
+    fn get_db(&self) -> i64 {
+        self.db
+    }
+}
+
+fn validate_timeout(timeout: Option<Duration>, what: &str) -> Result<(), CustomRedisError> {
+    if timeout == Some(Duration::ZERO) {
+        return Err(CustomRedisError::InvalidConfiguration(format!(
+            "Redis {what} timeout cannot be Duration::ZERO - use None for no timeout"
+        )));
+    }
+    Ok(())
+}
+
+impl SelfHealingRedisClient {
+    /// Create a self-healing client. Arguments match
+    /// `RedisClient::with_config`, and like it, this fails fast if Redis is
+    /// unreachable at startup. See the `SelfHealingRedisClient` docs for when
+    /// to use this. Named distinctly because `RedisClient::with_config` call
+    /// sites leave the connection type to inference, and a same-named
+    /// constructor here would make them ambiguous.
+    pub async fn with_config_self_healing(
+        addr: String,
+        compression: CompressionConfig,
+        format: RedisValueFormat,
+        response_timeout: Option<Duration>,
+        connection_timeout: Option<Duration>,
+    ) -> Result<SelfHealingRedisClient, CustomRedisError> {
+        let client = redis::Client::open(addr)?;
+
+        validate_timeout(response_timeout, "response")?;
+        validate_timeout(connection_timeout, "connection")?;
+
+        let mut config = redis::AsyncConnectionConfig::new();
+        if let Some(timeout) = response_timeout {
+            config = config.set_response_timeout(timeout);
+        }
+        if let Some(timeout) = connection_timeout {
+            config = config.set_connection_timeout(timeout);
+        }
+
+        let initial = client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await?;
+        let db = client.get_connection_info().redis.db;
+
+        let connection = SelfHealingConnection {
+            client,
+            config,
+            db,
+            connection: Arc::new(Mutex::new(Some(initial))),
+        };
+
+        Ok(RedisClient {
+            connection,
+            compression,
+            format,
+        })
+    }
 }
 
 impl RedisClient {
@@ -113,22 +258,8 @@ impl RedisClient {
         let client = redis::Client::open(addr)?;
 
         // Validate that Duration::ZERO is not passed - use None instead
-        if let Some(timeout) = response_timeout {
-            if timeout.is_zero() {
-                return Err(CustomRedisError::InvalidConfiguration(
-                    "Redis response timeout cannot be Duration::ZERO - use None for no timeout"
-                        .to_string(),
-                ));
-            }
-        }
-        if let Some(timeout) = connection_timeout {
-            if timeout.is_zero() {
-                return Err(CustomRedisError::InvalidConfiguration(
-                    "Redis connection timeout cannot be Duration::ZERO - use None for no timeout"
-                        .to_string(),
-                ));
-            }
-        }
+        validate_timeout(response_timeout, "response")?;
+        validate_timeout(connection_timeout, "connection")?;
 
         // Use Redis native timeout configuration
         // None means no timeout (blocks indefinitely)
@@ -152,51 +283,53 @@ impl RedisClient {
             format,
         })
     }
+}
 
-    /// Attempt to decompress data, falling back to original if not compressed
-    ///
-    /// Mimics Django's ZstdCompressor.decompress() behavior:
-    /// - Try to decompress with zstd
-    /// - If decompression fails, return original data unchanged
-    /// - This allows graceful handling of both compressed and uncompressed data
-    ///
-    /// Logs a warning if decompression fails and data starts with zstd magic bytes,
-    /// which indicates potential corruption rather than uncompressed data.
-    pub(crate) fn try_decompress(data: Vec<u8>) -> Vec<u8> {
-        match zstd::decode_all(&data[..]) {
-            Ok(decompressed) => decompressed,
-            Err(e) => {
-                // Check if data starts with zstd magic bytes (0x28, 0xB5, 0x2F, 0xFD)
-                // If so, this is likely corruption rather than uncompressed data
-                if data.len() >= 4 && data[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-                    warn!(
-                        error = %e,
-                        data_len = data.len(),
-                        "Failed to decompress data with zstd magic bytes - possible corruption"
-                    );
-                }
-                data
+/// Attempt to decompress data, falling back to original if not compressed
+///
+/// Mimics Django's ZstdCompressor.decompress() behavior:
+/// - Try to decompress with zstd
+/// - If decompression fails, return original data unchanged
+/// - This allows graceful handling of both compressed and uncompressed data
+///
+/// Logs a warning if decompression fails and data starts with zstd magic bytes,
+/// which indicates potential corruption rather than uncompressed data.
+pub(crate) fn try_decompress(data: Vec<u8>) -> Vec<u8> {
+    match zstd::decode_all(&data[..]) {
+        Ok(decompressed) => decompressed,
+        Err(e) => {
+            // Check if data starts with zstd magic bytes (0x28, 0xB5, 0x2F, 0xFD)
+            // If so, this is likely corruption rather than uncompressed data
+            if data.len() >= 4 && data[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+                warn!(
+                    error = %e,
+                    data_len = data.len(),
+                    "Failed to decompress data with zstd magic bytes - possible corruption"
+                );
             }
+            data
         }
     }
+}
 
-    /// Compress data if it exceeds the configured threshold
-    ///
-    /// Mimics Django's ZstdCompressor.compress() behavior:
-    /// - Only compress if enabled and data size > threshold
-    /// - Uses configured compression level (default 0 to match Django)
-    /// - Returns error if compression fails
-    pub(crate) fn maybe_compress(
-        data: Vec<u8>,
-        config: &CompressionConfig,
-    ) -> Result<Vec<u8>, CustomRedisError> {
-        if config.enabled && data.len() > config.threshold {
-            zstd::encode_all(&data[..], config.level).map_err(|e| e.into())
-        } else {
-            Ok(data)
-        }
+/// Compress data if it exceeds the configured threshold
+///
+/// Mimics Django's ZstdCompressor.compress() behavior:
+/// - Only compress if enabled and data size > threshold
+/// - Uses configured compression level (default 0 to match Django)
+/// - Returns error if compression fails
+pub(crate) fn maybe_compress(
+    data: Vec<u8>,
+    config: &CompressionConfig,
+) -> Result<Vec<u8>, CustomRedisError> {
+    if config.enabled && data.len() > config.threshold {
+        zstd::encode_all(&data[..], config.level).map_err(|e| e.into())
+    } else {
+        Ok(data)
     }
+}
 
+impl<C: ConnectionLike + Clone + Send + Sync> RedisClient<C> {
     /// Serialize a string value according to the format and apply compression if configured
     ///
     /// This helper consolidates the common pattern of:
@@ -217,7 +350,7 @@ impl RedisClient {
             }
         };
 
-        Self::maybe_compress(bytes, &self.compression)
+        maybe_compress(bytes, &self.compression)
     }
 
     /// Evaluate a Lua script (EVALSHA with EVAL fallback) and decode the reply
@@ -246,7 +379,7 @@ impl RedisClient {
 }
 
 #[async_trait]
-impl Client for RedisClient {
+impl<C: ConnectionLike + Clone + Send + Sync> Client for RedisClient<C> {
     async fn zrangebyscore(
         &self,
         k: String,
@@ -289,7 +422,7 @@ impl Client for RedisClient {
 
         // Always attempt decompression - handles both compressed and uncompressed data gracefully
         // This ensures clients can read data regardless of compression settings used when writing
-        let decompressed = Self::try_decompress(raw_bytes);
+        let decompressed = try_decompress(raw_bytes);
 
         match format {
             RedisValueFormat::Pickle => {
@@ -318,7 +451,7 @@ impl Client for RedisClient {
 
         // Always attempt decompression - handles both compressed and uncompressed data gracefully
         // This ensures clients can read data regardless of compression settings used when writing
-        Ok(Self::try_decompress(raw_bytes))
+        Ok(try_decompress(raw_bytes))
     }
 
     async fn set_bytes(
@@ -628,7 +761,7 @@ impl Client for RedisClient {
     }
 }
 
-impl RedisClient {
+impl<C: ConnectionLike + Clone + Send + Sync> RedisClient<C> {
     /// Process a single pipeline result based on the command type.
     fn process_pipeline_result(
         &self,
@@ -641,7 +774,7 @@ impl RedisClient {
                 if bytes.is_empty() {
                     return Err(CustomRedisError::NotFound);
                 }
-                let decompressed = Self::try_decompress(bytes);
+                let decompressed = try_decompress(bytes);
                 let string = match format {
                     RedisValueFormat::Pickle => {
                         serde_pickle::from_slice(&decompressed, Default::default())?
@@ -658,7 +791,7 @@ impl RedisClient {
                 if bytes.is_empty() {
                     return Err(CustomRedisError::NotFound);
                 }
-                let decompressed = Self::try_decompress(bytes);
+                let decompressed = try_decompress(bytes);
                 Ok(PipelineResult::Bytes(decompressed))
             }
             PipelineCommand::Set { .. }
@@ -746,7 +879,7 @@ mod tests {
                     original.len(),
                     config.threshold
                 );
-                let decompressed = RedisClient::try_decompress(processed.to_vec());
+                let decompressed = try_decompress(processed.to_vec());
                 assert_eq!(decompressed, original);
             } else {
                 assert_eq!(processed, original, "Expected no compression");
@@ -823,7 +956,7 @@ mod tests {
         #[test]
         fn test_try_decompress_uncompressed() {
             let original = b"Hello, World!".to_vec();
-            let result = RedisClient::try_decompress(original.clone());
+            let result = try_decompress(original.clone());
             assert_eq!(result, original);
         }
 
@@ -831,7 +964,7 @@ mod tests {
         fn test_try_decompress_compressed() {
             let original = b"Hello, World!".to_vec();
             let compressed = zstd::encode_all(&original[..], 0).unwrap();
-            let result = RedisClient::try_decompress(compressed);
+            let result = try_decompress(compressed);
             assert_eq!(result, original);
         }
 
@@ -839,7 +972,7 @@ mod tests {
         fn test_disabled() {
             let data = vec![0u8; 1000];
             let config = CompressionConfig::disabled();
-            let result = RedisClient::maybe_compress(data.clone(), &config).unwrap();
+            let result = maybe_compress(data.clone(), &config).unwrap();
             assert_eq!(result, data);
         }
 
@@ -847,7 +980,7 @@ mod tests {
         fn test_below_threshold() {
             let data = vec![0u8; 100];
             let config = CompressionConfig::default();
-            let result = RedisClient::maybe_compress(data.clone(), &config).unwrap();
+            let result = maybe_compress(data.clone(), &config).unwrap();
             assert_eq!(result, data);
         }
 
@@ -855,7 +988,7 @@ mod tests {
         fn test_above_threshold() {
             let data = vec![0u8; 1000];
             let config = CompressionConfig::default();
-            let result = RedisClient::maybe_compress(data.clone(), &config).unwrap();
+            let result = maybe_compress(data.clone(), &config).unwrap();
             helpers::assert_compression_applied(&data, &result, &config);
         }
 
@@ -863,7 +996,7 @@ mod tests {
         fn test_exactly_at_threshold() {
             let data = vec![0u8; 512];
             let config = CompressionConfig::default();
-            let result = RedisClient::maybe_compress(data.clone(), &config).unwrap();
+            let result = maybe_compress(data.clone(), &config).unwrap();
             assert_eq!(result, data); // Should NOT compress (> threshold, not >=)
         }
 
@@ -871,7 +1004,7 @@ mod tests {
         fn test_one_byte_over_threshold() {
             let data = vec![0u8; 513];
             let config = CompressionConfig::default();
-            let result = RedisClient::maybe_compress(data.clone(), &config).unwrap();
+            let result = maybe_compress(data.clone(), &config).unwrap();
             helpers::assert_compression_applied(&data, &result, &config);
         }
 
@@ -879,8 +1012,8 @@ mod tests {
         fn test_roundtrip() {
             let data = vec![42u8; 1000];
             let config = CompressionConfig::default();
-            let compressed = RedisClient::maybe_compress(data.clone(), &config).unwrap();
-            let decompressed = RedisClient::try_decompress(compressed);
+            let compressed = maybe_compress(data.clone(), &config).unwrap();
+            let decompressed = try_decompress(compressed);
             assert_eq!(decompressed, data);
         }
 
@@ -888,7 +1021,7 @@ mod tests {
         fn test_custom_threshold() {
             let data = vec![0u8; 256];
             let config = CompressionConfig::new(true, 128, 0);
-            let result = RedisClient::maybe_compress(data.clone(), &config).unwrap();
+            let result = maybe_compress(data.clone(), &config).unwrap();
             helpers::assert_compression_applied(&data, &result, &config);
         }
 
@@ -898,15 +1031,13 @@ mod tests {
             let config_level1 = CompressionConfig::new(true, 512, 1);
             let config_level10 = CompressionConfig::new(true, 512, 10);
 
-            let compressed_level1 =
-                RedisClient::maybe_compress(data.clone(), &config_level1).unwrap();
-            let compressed_level10 =
-                RedisClient::maybe_compress(data.clone(), &config_level10).unwrap();
+            let compressed_level1 = maybe_compress(data.clone(), &config_level1).unwrap();
+            let compressed_level10 = maybe_compress(data.clone(), &config_level10).unwrap();
 
             assert!(compressed_level10.len() <= compressed_level1.len());
 
-            let decompressed1 = RedisClient::try_decompress(compressed_level1);
-            let decompressed10 = RedisClient::try_decompress(compressed_level10);
+            let decompressed1 = try_decompress(compressed_level1);
+            let decompressed10 = try_decompress(compressed_level10);
             assert_eq!(decompressed1, data);
             assert_eq!(decompressed10, data);
         }
@@ -927,11 +1058,11 @@ mod tests {
             let config = CompressionConfig::disabled();
 
             let serialized = helpers::serialize_value(test_value, RedisValueFormat::Pickle);
-            let processed = RedisClient::maybe_compress(serialized.clone(), &config).unwrap();
+            let processed = maybe_compress(serialized.clone(), &config).unwrap();
 
             helpers::assert_compression_applied(&serialized, &processed, &config);
 
-            let decompressed = RedisClient::try_decompress(processed);
+            let decompressed = try_decompress(processed);
             let deserialized = helpers::deserialize_value(&decompressed, RedisValueFormat::Pickle);
             assert_eq!(deserialized, test_value);
         }
@@ -942,11 +1073,11 @@ mod tests {
             let config = CompressionConfig::default();
 
             let serialized = helpers::serialize_value(&test_value, RedisValueFormat::Pickle);
-            let processed = RedisClient::maybe_compress(serialized.clone(), &config).unwrap();
+            let processed = maybe_compress(serialized.clone(), &config).unwrap();
 
             helpers::assert_compression_applied(&serialized, &processed, &config);
 
-            let decompressed = RedisClient::try_decompress(processed);
+            let decompressed = try_decompress(processed);
             let deserialized = helpers::deserialize_value(&decompressed, RedisValueFormat::Pickle);
             assert_eq!(deserialized, test_value);
         }
@@ -957,11 +1088,11 @@ mod tests {
             let config = CompressionConfig::disabled();
 
             let serialized = helpers::serialize_value(test_value, RedisValueFormat::Utf8);
-            let processed = RedisClient::maybe_compress(serialized.clone(), &config).unwrap();
+            let processed = maybe_compress(serialized.clone(), &config).unwrap();
 
             helpers::assert_compression_applied(&serialized, &processed, &config);
 
-            let decompressed = RedisClient::try_decompress(processed);
+            let decompressed = try_decompress(processed);
             let deserialized = helpers::deserialize_value(&decompressed, RedisValueFormat::Utf8);
             assert_eq!(deserialized, test_value);
         }
@@ -972,11 +1103,11 @@ mod tests {
             let config = CompressionConfig::default();
 
             let serialized = helpers::serialize_value(&test_value, RedisValueFormat::Utf8);
-            let processed = RedisClient::maybe_compress(serialized.clone(), &config).unwrap();
+            let processed = maybe_compress(serialized.clone(), &config).unwrap();
 
             helpers::assert_compression_applied(&serialized, &processed, &config);
 
-            let decompressed = RedisClient::try_decompress(processed);
+            let decompressed = try_decompress(processed);
             let deserialized = helpers::deserialize_value(&decompressed, RedisValueFormat::Utf8);
             assert_eq!(deserialized, test_value);
         }
@@ -1004,20 +1135,18 @@ mod tests {
 
             let pickle_serialized =
                 helpers::serialize_value(&large_value, RedisValueFormat::Pickle);
-            let pickle_compressed =
-                RedisClient::maybe_compress(pickle_serialized.clone(), &config).unwrap();
+            let pickle_compressed = maybe_compress(pickle_serialized.clone(), &config).unwrap();
             helpers::assert_compression_applied(&pickle_serialized, &pickle_compressed, &config);
 
             let utf8_serialized = helpers::serialize_value(&large_value, RedisValueFormat::Utf8);
-            let utf8_compressed =
-                RedisClient::maybe_compress(utf8_serialized.clone(), &config).unwrap();
+            let utf8_compressed = maybe_compress(utf8_serialized.clone(), &config).unwrap();
             helpers::assert_compression_applied(&utf8_serialized, &utf8_compressed, &config);
 
-            let pickle_decompressed = RedisClient::try_decompress(pickle_compressed);
+            let pickle_decompressed = try_decompress(pickle_compressed);
             let pickle_result =
                 helpers::deserialize_value(&pickle_decompressed, RedisValueFormat::Pickle);
 
-            let utf8_decompressed = RedisClient::try_decompress(utf8_compressed);
+            let utf8_decompressed = try_decompress(utf8_compressed);
             let utf8_result =
                 helpers::deserialize_value(&utf8_decompressed, RedisValueFormat::Utf8);
 
@@ -1028,12 +1157,12 @@ mod tests {
         #[test]
         fn test_try_decompress_handles_both_compressed_and_uncompressed() {
             let uncompressed = b"hello world".to_vec();
-            let result = RedisClient::try_decompress(uncompressed.clone());
+            let result = try_decompress(uncompressed.clone());
             assert_eq!(result, uncompressed);
 
             let large_data = "x".repeat(1000);
             let compressed = zstd::encode_all(large_data.as_bytes(), 0).unwrap();
-            let decompressed = RedisClient::try_decompress(compressed);
+            let decompressed = try_decompress(compressed);
             assert_eq!(decompressed, large_data.as_bytes());
         }
 
@@ -1044,11 +1173,11 @@ mod tests {
 
             let compressed_config = CompressionConfig::default();
             let serialized = helpers::serialize_value(&test_value, RedisValueFormat::Pickle);
-            let compressed = RedisClient::maybe_compress(serialized, &compressed_config).unwrap();
+            let compressed = maybe_compress(serialized, &compressed_config).unwrap();
 
             assert!(compressed.len() < test_value.len());
 
-            let decompressed = RedisClient::try_decompress(compressed);
+            let decompressed = try_decompress(compressed);
             let result = helpers::deserialize_value(&decompressed, RedisValueFormat::Pickle);
 
             assert_eq!(result, test_value);
@@ -1107,7 +1236,7 @@ mod integration_tests {
     use crate::{ClientPipelineExt, PipelineResult};
     use testcontainers::core::{IntoContainerPort, WaitFor};
     use testcontainers::runners::AsyncRunner;
-    use testcontainers::GenericImage;
+    use testcontainers::{GenericImage, ImageExt};
 
     async fn create_test_client() -> (RedisClient, testcontainers::ContainerAsync<GenericImage>) {
         let container = GenericImage::new("redis", "7-alpine")
@@ -1132,6 +1261,119 @@ mod integration_tests {
         .unwrap();
 
         (client, container)
+    }
+
+    // Kill the Redis container and bring it back on the same port: the plain
+    // client's multiplexed connection is dead for good, while the self-healing
+    // client reconnects and resumes serving commands.
+    #[tokio::test]
+    #[ignore] // Requires Docker; run with: cargo test integration_tests -- --ignored
+    async fn test_self_healing_client_reconnects_after_redis_restart() {
+        // A fixed host port: docker assigns a NEW random host port when a
+        // killed container restarts, which would leave both clients dialing a
+        // dead port and turn this test into a false failure.
+        let host_port = 30000 + (std::process::id() % 10000) as u16;
+        let container = GenericImage::new("redis", "7-alpine")
+            .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+            .with_mapped_port(host_port, 6379.tcp())
+            .start()
+            .await
+            .unwrap();
+        let host = container.get_host().await.unwrap();
+        let port = container.get_host_port_ipv4(6379).await.unwrap();
+        let url = format!("redis://{host}:{port}");
+
+        let timeouts = (
+            Some(Duration::from_millis(1000)),
+            Some(Duration::from_millis(2000)),
+        );
+        // The readiness banner can land a hair before the socket accepts, so
+        // probe with a real command until Redis answers.
+        let mut plain = None;
+        for _ in 0..20 {
+            if let Ok(c) = RedisClient::with_config(
+                url.clone(),
+                CompressionConfig::disabled(),
+                RedisValueFormat::Utf8,
+                timeouts.0,
+                timeouts.1,
+            )
+            .await
+            {
+                if c.set("probe".to_string(), "1".to_string()).await.is_ok() {
+                    plain = Some(c);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let plain = plain.expect("redis container never became ready");
+        let healing = SelfHealingRedisClient::with_config_self_healing(
+            url,
+            CompressionConfig::disabled(),
+            RedisValueFormat::Utf8,
+            timeouts.0,
+            timeouts.1,
+        )
+        .await
+        .unwrap();
+
+        plain
+            .set("plain".to_string(), "v".to_string())
+            .await
+            .unwrap();
+        healing
+            .set("healing".to_string(), "v".to_string())
+            .await
+            .unwrap();
+
+        // Kill/start via the docker CLI: `ContainerAsync::stop_with_timeout` can
+        // hang on a current-thread runtime, and an abrupt kill matches the
+        // node-replacement failure this guards against.
+        let docker = |args: Vec<String>| {
+            let status = std::process::Command::new("docker")
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "docker {args:?} failed");
+        };
+        docker(vec!["kill".to_string(), container.id().to_string()]);
+
+        assert!(plain
+            .set("plain".to_string(), "v".to_string())
+            .await
+            .is_err());
+        // First command after the drop fails and kicks off the manager's reconnect.
+        assert!(healing
+            .set("healing".to_string(), "v".to_string())
+            .await
+            .is_err());
+
+        docker(vec!["start".to_string(), container.id().to_string()]);
+
+        let mut healed = false;
+        for _ in 0..40 {
+            if healing
+                .set("healing".to_string(), "v".to_string())
+                .await
+                .is_ok()
+            {
+                healed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            healed,
+            "SelfHealingRedisClient never recovered after the Redis restart"
+        );
+
+        // The plain client's connection stays dead - the failure mode the
+        // self-healing client exists to avoid.
+        assert!(plain
+            .set("plain".to_string(), "v".to_string())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

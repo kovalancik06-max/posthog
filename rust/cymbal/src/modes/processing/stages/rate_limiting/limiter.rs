@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use common_redis::{CustomRedisError, RedisClient};
+use common_redis::{CustomRedisError, RedisClient, SelfHealingRedisClient};
 use uuid::Uuid;
 
 use crate::modes::processing::rules::rate_limit::BucketParams;
@@ -93,6 +93,18 @@ impl ScriptRunner for RedisClient {
         args: Vec<String>,
     ) -> Result<Vec<i64>, CustomRedisError> {
         RedisClient::eval_int_vec(self, script, keys, args).await
+    }
+}
+
+#[async_trait]
+impl ScriptRunner for SelfHealingRedisClient {
+    async fn eval_int_vec(
+        &self,
+        script: &str,
+        keys: Vec<String>,
+        args: Vec<String>,
+    ) -> Result<Vec<i64>, CustomRedisError> {
+        SelfHealingRedisClient::eval_int_vec(self, script, keys, args).await
     }
 }
 

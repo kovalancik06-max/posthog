@@ -1,5 +1,5 @@
 use common_kafka::kafka_producer::{create_kafka_producer, KafkaContext};
-use common_redis::{Client as RedisClientTrait, RedisClient};
+use common_redis::{Client as RedisClientTrait, SelfHealingRedisClient};
 use health::HealthRegistry;
 use moka::future::{Cache, CacheBuilder};
 use rdkafka::producer::FutureProducer;
@@ -76,7 +76,7 @@ impl AppContext {
             "cymbal_processing",
         )?;
 
-        let issue_buckets_redis_client = RedisClient::with_config(
+        let issue_buckets_redis_client = SelfHealingRedisClient::with_config_self_healing(
             config.issue_buckets_redis_url.clone(),
             common_redis::CompressionConfig::disabled(),
             common_redis::RedisValueFormat::default(),
@@ -207,7 +207,7 @@ async fn build_rate_limiter(
 
     // Dedicated connection to the rate-limiter Redis. Defaults to localhost,
     // which is shared with the issue-buckets Redis in local dev.
-    let client = RedisClient::with_config(
+    let client = SelfHealingRedisClient::with_config_self_healing(
         config.error_tracking_rate_limiter_redis_url.clone(),
         common_redis::CompressionConfig::disabled(),
         common_redis::RedisValueFormat::Utf8,
