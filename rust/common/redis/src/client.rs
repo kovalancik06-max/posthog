@@ -79,13 +79,19 @@ fn value_has_readonly_error(value: &Value) -> bool {
     }
 }
 
+/// How long commands fail fast after a dial attempt fails, so a sustained
+/// outage costs at most one connection-timeout wait per cooldown window
+/// instead of one per command.
+const DIAL_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Connection slot state shared by all clones of a [`SelfHealingConnection`].
-/// Kept generic and lock-free so the single-flight and generation rules are
-/// unit-testable without a Redis.
+/// Kept generic and lock-free so the single-flight, generation, and cooldown
+/// rules are unit-testable without a Redis.
 struct DialSlot<C> {
     conn: Option<C>,
     generation: u64,
     dialing: bool,
+    retry_after: Option<std::time::Instant>,
 }
 
 enum Acquire<C> {
@@ -93,7 +99,8 @@ enum Acquire<C> {
     Ready(C, u64),
     /// Slot is empty and this caller won the right to dial.
     Dial,
-    /// Slot is empty and another caller is already dialing: fail fast.
+    /// Slot is empty and another caller is dialing, or the last dial failed
+    /// within the cooldown window: fail fast.
     Busy,
 }
 
@@ -103,14 +110,18 @@ impl<C: Clone> DialSlot<C> {
             conn: Some(conn),
             generation: 0,
             dialing: false,
+            retry_after: None,
         }
     }
 
-    fn acquire(&mut self) -> Acquire<C> {
+    fn acquire(&mut self, now: std::time::Instant) -> Acquire<C> {
         if let Some(conn) = self.conn.clone() {
             return Acquire::Ready(conn, self.generation);
         }
         if self.dialing {
+            return Acquire::Busy;
+        }
+        if self.retry_after.is_some_and(|t| now < t) {
             return Acquire::Busy;
         }
         self.dialing = true;
@@ -120,7 +131,12 @@ impl<C: Clone> DialSlot<C> {
     fn install(&mut self, conn: C) -> u64 {
         self.conn = Some(conn);
         self.generation += 1;
+        self.retry_after = None;
         self.generation
+    }
+
+    fn dial_failed(&mut self, now: std::time::Instant, cooldown: Duration) {
+        self.retry_after = Some(now + cooldown);
     }
 
     /// Clear the slot, but only if the failing connection is still the
@@ -145,24 +161,35 @@ impl Drop for DialGuard<'_> {
 
 impl SelfHealingConnection {
     async fn current(&self) -> RedisResult<(MultiplexedConnection, u64)> {
-        match self.slot.lock().unwrap().acquire() {
+        match self.slot.lock().unwrap().acquire(std::time::Instant::now()) {
             Acquire::Ready(conn, generation) => return Ok((conn, generation)),
             Acquire::Busy => {
                 return Err(RedisError::from((
                     redis::ErrorKind::IoError,
-                    "redis reconnect already in progress",
+                    "redis reconnect in progress or cooling down",
                 )))
             }
             Acquire::Dial => {}
         }
 
         let _guard = DialGuard(&self.slot);
-        let conn = self
+        match self
             .client
             .get_multiplexed_async_connection_with_config(&self.config)
-            .await?;
-        let generation = self.slot.lock().unwrap().install(conn.clone());
-        Ok((conn, generation))
+            .await
+        {
+            Ok(conn) => {
+                let generation = self.slot.lock().unwrap().install(conn.clone());
+                Ok((conn, generation))
+            }
+            Err(e) => {
+                self.slot
+                    .lock()
+                    .unwrap()
+                    .dial_failed(std::time::Instant::now(), DIAL_COOLDOWN);
+                Err(e)
+            }
+        }
     }
 
     async fn run<T, F, Fut>(&self, call: F, has_role_error: fn(&T) -> bool) -> RedisResult<T>
@@ -989,56 +1016,90 @@ mod tests {
 
     mod dial_slot {
         use super::*;
+        use std::time::Instant;
 
         #[test]
         fn acquire_returns_installed_connection_and_generation() {
             let mut slot = DialSlot::new("a");
-            assert!(matches!(slot.acquire(), Acquire::Ready("a", 0)));
+            assert!(matches!(
+                slot.acquire(Instant::now()),
+                Acquire::Ready("a", 0)
+            ));
         }
 
-        // P1 guard: while one caller dials, others fail fast instead of each
-        // opening their own connection.
+        // While one caller dials, others fail fast instead of each opening
+        // their own connection.
         #[test]
         fn concurrent_acquires_fail_fast_while_dialing() {
+            let now = Instant::now();
             let mut slot = DialSlot::new("a");
             slot.invalidate(0);
-            assert!(matches!(slot.acquire(), Acquire::Dial));
-            assert!(matches!(slot.acquire(), Acquire::Busy));
+            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            assert!(matches!(slot.acquire(now), Acquire::Busy));
             // The winning dialer installs; the slot serves again.
             slot.dialing = false;
             let generation = slot.install("b");
-            assert!(matches!(slot.acquire(), Acquire::Ready("b", g) if g == generation));
+            assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == generation));
         }
 
-        // P1 guard: a cancelled/failed dial releases the single-flight lock so
-        // a later caller can dial (DialGuard clears `dialing` on drop).
+        // A cancelled dial releases the single-flight lock so a later caller
+        // can dial (DialGuard clears `dialing` on drop).
         #[test]
-        fn failed_dial_releases_single_flight() {
+        fn cancelled_dial_releases_single_flight() {
+            let now = Instant::now();
             let mut slot = DialSlot::new("a");
             slot.invalidate(0);
-            assert!(matches!(slot.acquire(), Acquire::Dial));
+            assert!(matches!(slot.acquire(now), Acquire::Dial));
             slot.dialing = false;
-            assert!(matches!(slot.acquire(), Acquire::Dial));
+            assert!(matches!(slot.acquire(now), Acquire::Dial));
         }
 
-        // P2 guard: a straggling error from a dead connection must not evict
-        // the replacement another caller already installed.
+        // A failed dial opens a cooldown window: commands fail fast instead of
+        // each paying the full connection timeout during an outage. The window
+        // closing allows a fresh dial, and an install clears it entirely.
+        #[test]
+        fn failed_dial_opens_cooldown_window() {
+            let now = Instant::now();
+            let cooldown = Duration::from_secs(1);
+            let mut slot = DialSlot::new("a");
+            slot.invalidate(0);
+            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            slot.dialing = false;
+            slot.dial_failed(now, cooldown);
+            assert!(matches!(slot.acquire(now), Acquire::Busy));
+            assert!(matches!(slot.acquire(now + cooldown), Acquire::Dial));
+        }
+
+        #[test]
+        fn install_clears_cooldown() {
+            let now = Instant::now();
+            let mut slot = DialSlot::new("a");
+            slot.invalidate(0);
+            slot.dial_failed(now, Duration::from_secs(1));
+            slot.install("b");
+            slot.invalidate(1);
+            assert!(matches!(slot.acquire(now), Acquire::Dial));
+        }
+
+        // A straggling error from a dead connection must not evict the
+        // replacement another caller already installed.
         #[test]
         fn stale_generation_does_not_evict_replacement() {
+            let now = Instant::now();
             let mut slot = DialSlot::new("a");
             let old_generation = 0;
             slot.invalidate(old_generation);
             slot.dialing = false;
             let new_generation = slot.install("b");
             slot.invalidate(old_generation);
-            assert!(matches!(slot.acquire(), Acquire::Ready("b", g) if g == new_generation));
+            assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == new_generation));
         }
 
         #[test]
         fn current_generation_error_clears_slot() {
             let mut slot = DialSlot::new("a");
             slot.invalidate(0);
-            assert!(matches!(slot.acquire(), Acquire::Dial));
+            assert!(matches!(slot.acquire(Instant::now()), Acquire::Dial));
         }
 
         // Failover can demote a still-live node to a replica; READONLY replies
