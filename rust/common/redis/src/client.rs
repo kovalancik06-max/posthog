@@ -32,17 +32,19 @@ pub type SelfHealingRedisClient = RedisClient<SelfHealingConnection>;
 /// A `ConnectionLike` that lazily redials its `MultiplexedConnection` after a
 /// connection-level failure. Each command clones the current connection; when
 /// a command fails with a dropped/IO/timeout error the shared slot is cleared,
-/// and the next command dials a fresh connection (bounded by the configured
-/// connection timeout). Concurrent commands may race to redial — the extra
-/// connection is dropped, which is harmless. Same drop-and-rebuild approach as
-/// `common_limiters::custom_key_source`, packaged as a connection so the whole
-/// `Client` surface gets it.
+/// and a later command dials a fresh connection (bounded by the configured
+/// connection timeout). Redials are single-flight: while one caller dials,
+/// concurrent commands fail fast instead of stampeding Redis with connection
+/// attempts. Each installed connection carries a generation, so a straggling
+/// error from a dead connection cannot evict a newer healthy one. Same
+/// drop-and-rebuild approach as `common_limiters::custom_key_source`, packaged
+/// as a connection so the whole `Client` surface gets it.
 #[derive(Clone)]
 pub struct SelfHealingConnection {
     client: redis::Client,
     config: redis::AsyncConnectionConfig,
     db: i64,
-    connection: Arc<Mutex<Option<MultiplexedConnection>>>,
+    slot: Arc<Mutex<DialSlot<MultiplexedConnection>>>,
 }
 
 fn is_connection_error(e: &RedisError) -> bool {
@@ -51,22 +53,90 @@ fn is_connection_error(e: &RedisError) -> bool {
     e.is_connection_dropped() || e.is_io_error() || e.is_timeout()
 }
 
-impl SelfHealingConnection {
-    async fn current(&self) -> RedisResult<MultiplexedConnection> {
-        if let Some(conn) = self.connection.lock().unwrap().clone() {
-            return Ok(conn);
+/// Connection slot state shared by all clones of a [`SelfHealingConnection`].
+/// Kept generic and lock-free so the single-flight and generation rules are
+/// unit-testable without a Redis.
+struct DialSlot<C> {
+    conn: Option<C>,
+    generation: u64,
+    dialing: bool,
+}
+
+enum Acquire<C> {
+    /// A connection is installed: use it, remember its generation.
+    Ready(C, u64),
+    /// Slot is empty and this caller won the right to dial.
+    Dial,
+    /// Slot is empty and another caller is already dialing: fail fast.
+    Busy,
+}
+
+impl<C: Clone> DialSlot<C> {
+    fn new(conn: C) -> Self {
+        DialSlot {
+            conn: Some(conn),
+            generation: 0,
+            dialing: false,
         }
-        // Dial without holding the lock; losers of a redial race are dropped.
+    }
+
+    fn acquire(&mut self) -> Acquire<C> {
+        if let Some(conn) = self.conn.clone() {
+            return Acquire::Ready(conn, self.generation);
+        }
+        if self.dialing {
+            return Acquire::Busy;
+        }
+        self.dialing = true;
+        Acquire::Dial
+    }
+
+    fn install(&mut self, conn: C) -> u64 {
+        self.conn = Some(conn);
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Clear the slot, but only if the failing connection is still the
+    /// installed one — a straggling error from an old generation must not
+    /// evict a newer healthy connection.
+    fn invalidate(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.conn = None;
+        }
+    }
+}
+
+/// Clears `dialing` when the dial attempt completes, errors, or is cancelled
+/// (the caller's future can be dropped at the connect await point).
+struct DialGuard<'a>(&'a Mutex<DialSlot<MultiplexedConnection>>);
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().dialing = false;
+    }
+}
+
+impl SelfHealingConnection {
+    async fn current(&self) -> RedisResult<(MultiplexedConnection, u64)> {
+        match self.slot.lock().unwrap().acquire() {
+            Acquire::Ready(conn, generation) => return Ok((conn, generation)),
+            Acquire::Busy => {
+                return Err(RedisError::from((
+                    redis::ErrorKind::IoError,
+                    "redis reconnect already in progress",
+                )))
+            }
+            Acquire::Dial => {}
+        }
+
+        let _guard = DialGuard(&self.slot);
         let conn = self
             .client
             .get_multiplexed_async_connection_with_config(&self.config)
             .await?;
-        *self.connection.lock().unwrap() = Some(conn.clone());
-        Ok(conn)
-    }
-
-    fn invalidate(&self) {
-        self.connection.lock().unwrap().take();
+        let generation = self.slot.lock().unwrap().install(conn.clone());
+        Ok((conn, generation))
     }
 
     async fn run<T, F, Fut>(&self, call: F) -> RedisResult<T>
@@ -74,11 +144,11 @@ impl SelfHealingConnection {
         F: FnOnce(MultiplexedConnection) -> Fut,
         Fut: std::future::Future<Output = RedisResult<T>>,
     {
-        let conn = self.current().await?;
+        let (conn, generation) = self.current().await?;
         let result = call(conn).await;
         if let Err(e) = &result {
             if is_connection_error(e) {
-                self.invalidate();
+                self.slot.lock().unwrap().invalidate(generation);
             }
         }
         result
@@ -153,7 +223,7 @@ impl SelfHealingRedisClient {
             client,
             config,
             db,
-            connection: Arc::new(Mutex::new(Some(initial))),
+            slot: Arc::new(Mutex::new(DialSlot::new(initial))),
         };
 
         Ok(RedisClient {
@@ -884,6 +954,61 @@ mod tests {
             } else {
                 assert_eq!(processed, original, "Expected no compression");
             }
+        }
+    }
+
+    mod dial_slot {
+        use super::*;
+
+        #[test]
+        fn acquire_returns_installed_connection_and_generation() {
+            let mut slot = DialSlot::new("a");
+            assert!(matches!(slot.acquire(), Acquire::Ready("a", 0)));
+        }
+
+        // P1 guard: while one caller dials, others fail fast instead of each
+        // opening their own connection.
+        #[test]
+        fn concurrent_acquires_fail_fast_while_dialing() {
+            let mut slot = DialSlot::new("a");
+            slot.invalidate(0);
+            assert!(matches!(slot.acquire(), Acquire::Dial));
+            assert!(matches!(slot.acquire(), Acquire::Busy));
+            // The winning dialer installs; the slot serves again.
+            slot.dialing = false;
+            let generation = slot.install("b");
+            assert!(matches!(slot.acquire(), Acquire::Ready("b", g) if g == generation));
+        }
+
+        // P1 guard: a cancelled/failed dial releases the single-flight lock so
+        // a later caller can dial (DialGuard clears `dialing` on drop).
+        #[test]
+        fn failed_dial_releases_single_flight() {
+            let mut slot = DialSlot::new("a");
+            slot.invalidate(0);
+            assert!(matches!(slot.acquire(), Acquire::Dial));
+            slot.dialing = false;
+            assert!(matches!(slot.acquire(), Acquire::Dial));
+        }
+
+        // P2 guard: a straggling error from a dead connection must not evict
+        // the replacement another caller already installed.
+        #[test]
+        fn stale_generation_does_not_evict_replacement() {
+            let mut slot = DialSlot::new("a");
+            let old_generation = 0;
+            slot.invalidate(old_generation);
+            slot.dialing = false;
+            let new_generation = slot.install("b");
+            slot.invalidate(old_generation);
+            assert!(matches!(slot.acquire(), Acquire::Ready("b", g) if g == new_generation));
+        }
+
+        #[test]
+        fn current_generation_error_clears_slot() {
+            let mut slot = DialSlot::new("a");
+            slot.invalidate(0);
+            assert!(matches!(slot.acquire(), Acquire::Dial));
         }
     }
 
