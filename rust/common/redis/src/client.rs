@@ -98,9 +98,10 @@ fn value_has_readonly_error(value: &Value) -> bool {
     }
 }
 
-/// How long commands fail fast after a dial attempt fails, so a sustained
-/// outage costs at most one connection-timeout wait per cooldown window
-/// instead of one per command.
+/// How long commands fail fast after a failed dial or a cleared connection.
+/// Bounds redial frequency to one per window per process during any sustained
+/// failure loop: connect refused, a demoted node rejecting writes with
+/// READONLY, or a timeout streak.
 const DIAL_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// How many consecutive response timeouts (with no success in between) it
@@ -169,11 +170,15 @@ impl<C: Clone> DialSlot<C> {
 
     /// Clear the slot, but only if the failing connection is still the
     /// installed one — a straggling error from an old generation must not
-    /// evict a newer healthy connection.
-    fn invalidate(&mut self, generation: u64) {
-        if self.generation == generation {
+    /// evict a newer healthy connection. Clearing also arms the dial
+    /// cooldown: a demoted-but-live node accepts dials and then rejects
+    /// writes with READONLY, so without this the connect → fail → redial
+    /// loop runs at connection-setup speed until failover DNS settles.
+    fn invalidate(&mut self, generation: u64, now: std::time::Instant, cooldown: Duration) {
+        if self.generation == generation && self.conn.is_some() {
             self.conn = None;
             self.consecutive_timeouts = 0;
+            self.retry_after = Some(now + cooldown);
         }
     }
 
@@ -187,14 +192,13 @@ impl<C: Clone> DialSlot<C> {
 
     /// A command on `generation` timed out; invalidate only once
     /// [`TIMEOUT_INVALIDATE_THRESHOLD`] timeouts land in a row.
-    fn note_timeout(&mut self, generation: u64) {
+    fn note_timeout(&mut self, generation: u64, now: std::time::Instant, cooldown: Duration) {
         if self.generation != generation || self.conn.is_none() {
             return;
         }
         self.consecutive_timeouts += 1;
         if self.consecutive_timeouts >= TIMEOUT_INVALIDATE_THRESHOLD {
-            self.conn = None;
-            self.consecutive_timeouts = 0;
+            self.invalidate(generation, now, cooldown);
         }
     }
 }
@@ -249,14 +253,15 @@ impl SelfHealingConnection {
     {
         let (conn, generation) = self.current().await?;
         let result = call(conn).await;
+        let now = std::time::Instant::now();
         let mut slot = self.slot.lock().unwrap();
         match &result {
             Err(e) => match classify_failure(e) {
-                FailureClass::Hard => slot.invalidate(generation),
-                FailureClass::Timeout => slot.note_timeout(generation),
+                FailureClass::Hard => slot.invalidate(generation, now, DIAL_COOLDOWN),
+                FailureClass::Timeout => slot.note_timeout(generation, now, DIAL_COOLDOWN),
                 FailureClass::None => slot.note_success(generation),
             },
-            Ok(value) if has_role_error(value) => slot.invalidate(generation),
+            Ok(value) if has_role_error(value) => slot.invalidate(generation, now, DIAL_COOLDOWN),
             Ok(_) => slot.note_success(generation),
         }
         drop(slot);
@@ -1072,6 +1077,8 @@ mod tests {
         use super::*;
         use std::time::Instant;
 
+        const COOLDOWN: Duration = Duration::from_secs(1);
+
         #[test]
         fn acquire_returns_installed_connection_and_generation() {
             let mut slot = DialSlot::new("a");
@@ -1087,13 +1094,14 @@ mod tests {
         fn concurrent_acquires_fail_fast_while_dialing() {
             let now = Instant::now();
             let mut slot = DialSlot::new("a");
-            slot.invalidate(0);
-            assert!(matches!(slot.acquire(now), Acquire::Dial));
-            assert!(matches!(slot.acquire(now), Acquire::Busy));
+            slot.invalidate(0, now, COOLDOWN);
+            let after = now + COOLDOWN;
+            assert!(matches!(slot.acquire(after), Acquire::Dial));
+            assert!(matches!(slot.acquire(after), Acquire::Busy));
             // The winning dialer installs; the slot serves again.
             slot.dialing = false;
             let generation = slot.install("b");
-            assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == generation));
+            assert!(matches!(slot.acquire(after), Acquire::Ready("b", g) if g == generation));
         }
 
         // A cancelled dial releases the single-flight lock so a later caller
@@ -1102,37 +1110,57 @@ mod tests {
         fn cancelled_dial_releases_single_flight() {
             let now = Instant::now();
             let mut slot = DialSlot::new("a");
-            slot.invalidate(0);
-            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            slot.invalidate(0, now, COOLDOWN);
+            let after = now + COOLDOWN;
+            assert!(matches!(slot.acquire(after), Acquire::Dial));
             slot.dialing = false;
-            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            assert!(matches!(slot.acquire(after), Acquire::Dial));
         }
 
         // A failed dial opens a cooldown window: commands fail fast instead of
-        // each paying the full connection timeout during an outage. The window
-        // closing allows a fresh dial, and an install clears it entirely.
+        // each paying the full connection timeout during an outage.
         #[test]
         fn failed_dial_opens_cooldown_window() {
             let now = Instant::now();
-            let cooldown = Duration::from_secs(1);
             let mut slot = DialSlot::new("a");
-            slot.invalidate(0);
-            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            slot.invalidate(0, now, COOLDOWN);
+            let after = now + COOLDOWN;
+            assert!(matches!(slot.acquire(after), Acquire::Dial));
             slot.dialing = false;
-            slot.dial_failed(now, cooldown);
+            slot.dial_failed(after, COOLDOWN);
+            assert!(matches!(slot.acquire(after), Acquire::Busy));
+            assert!(matches!(slot.acquire(after + COOLDOWN), Acquire::Dial));
+        }
+
+        // Every slot-clearing invalidation arms the cooldown, so a live but
+        // demoted node (dial succeeds, writes fail READONLY) cannot drive a
+        // connect -> fail -> redial loop faster than one dial per window.
+        #[test]
+        fn invalidation_arms_cooldown() {
+            let now = Instant::now();
+            let mut slot = DialSlot::new("a");
+            slot.invalidate(0, now, COOLDOWN);
             assert!(matches!(slot.acquire(now), Acquire::Busy));
-            assert!(matches!(slot.acquire(now + cooldown), Acquire::Dial));
+            assert!(matches!(slot.acquire(now + COOLDOWN), Acquire::Dial));
+
+            // The demoted-node loop: install succeeds, the write fails, the
+            // re-invalidation arms the cooldown again.
+            slot.dialing = false;
+            let generation = slot.install("b");
+            let later = now + COOLDOWN;
+            slot.invalidate(generation, later, COOLDOWN);
+            assert!(matches!(slot.acquire(later), Acquire::Busy));
+            assert!(matches!(slot.acquire(later + COOLDOWN), Acquire::Dial));
         }
 
         #[test]
         fn install_clears_cooldown() {
             let now = Instant::now();
             let mut slot = DialSlot::new("a");
-            slot.invalidate(0);
-            slot.dial_failed(now, Duration::from_secs(1));
-            slot.install("b");
-            slot.invalidate(1);
-            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            slot.invalidate(0, now, COOLDOWN);
+            slot.dial_failed(now, COOLDOWN);
+            let generation = slot.install("b");
+            assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == generation));
         }
 
         // A straggling error from a dead connection must not evict the
@@ -1142,25 +1170,18 @@ mod tests {
             let now = Instant::now();
             let mut slot = DialSlot::new("a");
             let old_generation = 0;
-            slot.invalidate(old_generation);
+            slot.invalidate(old_generation, now, COOLDOWN);
             slot.dialing = false;
             let new_generation = slot.install("b");
-            slot.invalidate(old_generation);
+            slot.invalidate(old_generation, now, COOLDOWN);
             assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == new_generation));
         }
 
-        #[test]
-        fn current_generation_error_clears_slot() {
-            let mut slot = DialSlot::new("a");
-            slot.invalidate(0);
-            assert!(matches!(slot.acquire(Instant::now()), Acquire::Dial));
-        }
-
         // Failover can demote a still-live node to a replica: READONLY must
-        // redial immediately. A response timeout is ambiguous (slow Redis vs
-        // half-dead socket) and surfaces as an IO error, so it must classify
-        // as Timeout, not Hard — otherwise one slow command over cymbal's
-        // 100 ms budget churns a healthy connection.
+        // redial. A response timeout is ambiguous (slow Redis vs half-dead
+        // socket) and surfaces as an IO error, so it must classify as
+        // Timeout, not Hard — otherwise one slow command over cymbal's 100 ms
+        // budget churns a healthy connection.
         #[test]
         fn failures_classify_by_recovery_action() {
             let readonly = RedisError::from((redis::ErrorKind::ReadOnly, "READONLY"));
@@ -1192,21 +1213,21 @@ mod tests {
             let mut slot = DialSlot::new("a");
 
             for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD - 1 {
-                slot.note_timeout(0);
+                slot.note_timeout(0, now, COOLDOWN);
                 assert!(matches!(slot.acquire(now), Acquire::Ready("a", 0)));
             }
             slot.note_success(0);
             for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD - 1 {
-                slot.note_timeout(0);
+                slot.note_timeout(0, now, COOLDOWN);
                 assert!(matches!(slot.acquire(now), Acquire::Ready("a", 0)));
             }
-            slot.note_timeout(0);
-            assert!(matches!(slot.acquire(now), Acquire::Dial));
+            slot.note_timeout(0, now, COOLDOWN);
+            assert!(matches!(slot.acquire(now + COOLDOWN), Acquire::Dial));
 
             slot.dialing = false;
             let generation = slot.install("b");
             for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD {
-                slot.note_timeout(0);
+                slot.note_timeout(0, now, COOLDOWN);
             }
             assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == generation));
         }
