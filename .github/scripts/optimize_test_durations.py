@@ -86,6 +86,7 @@ _JUNIT_ARTIFACT_PREFIX = {
     "CorePOE": "junit-results-backend-core-poe",
     "Temporal": "junit-results-backend-temporal",
     "Products": "product-junit-results",
+    "Dagster": "junit-results-dagster",
 }
 
 

@@ -160,6 +160,7 @@ class TestJUnitShardSegmentFilter:
             "junit-results-backend-core-poe-1",
             "junit-results-backend-temporal-1",
             "product-junit-results-1",
+            "junit-results-dagster-1",
             "junit-results-backend-compat-1",  # unrelated, shouldn't match anything
         ):
             shard = tmp_path / name
@@ -191,6 +192,10 @@ class TestJUnitShardSegmentFilter:
             "posthog/test_foo.py::TestThing::test_one",
             "products/tasks/test_two.py::TestThing::test_two",
         }
+
+    def test_dagster_matches_junit_results_dagster_prefix(self, junit_dir: Path) -> None:
+        names = {s.name for s in JUnitShard.load_all(junit_dir, segment="Dagster")}
+        assert names == {"junit-results-dagster-1"}
 
     def test_unknown_segment_does_not_panic(self, junit_dir: Path):
         # Unknown segments fall back to lowercase passthrough — should just
