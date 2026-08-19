@@ -7,7 +7,7 @@ use axum::Json;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use metrics::counter;
-use prometheus_rw_proto::prometheus::v1::{metric_metadata::MetricType, WriteRequest};
+use prometheus_rw_proto::prometheus::v1::{metric_metadata::MetricType, MetricMetadata, WriteRequest};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::json;
@@ -69,15 +69,7 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
     // Metric-family name -> declared (type, unit). Only populated when the
     // sender includes the optional metadata block (vmagent and many agents
     // omit it, so the name-suffix heuristic in `classify` is the primary path).
-    let metadata: HashMap<String, (MetricType, String)> = req
-        .metadata
-        .iter()
-        .filter_map(|m| {
-            MetricType::try_from(m.r#type)
-                .ok()
-                .map(|t| (m.metric_family_name.clone(), (t, m.unit.clone())))
-        })
-        .collect();
+    let metadata = build_metadata_map(&req.metadata);
 
     let mut rows = Vec::new();
     let mut timestamps_overridden = 0u64;
@@ -207,6 +199,21 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
     (rows, timestamps_overridden)
 }
 
+/// Build the metric-family-name -> (type, unit) map from the optional metadata
+/// block. Entries with an unrecognized type are dropped. Shared by the row
+/// builder and the expansion estimate so both agree on exactly which units get
+/// cloned into rows.
+fn build_metadata_map(metadata: &[MetricMetadata]) -> HashMap<String, (MetricType, String)> {
+    metadata
+        .iter()
+        .filter_map(|m| {
+            MetricType::try_from(m.r#type)
+                .ok()
+                .map(|t| (m.metric_family_name.clone(), (t, m.unit.clone())))
+        })
+        .collect()
+}
+
 /// Look up declared metadata, falling back to the base family name —
 /// histogram/summary/counter families register under a base name while the
 /// exposed series append `_bucket`/`_sum`/`_count`/`_total`.
@@ -228,12 +235,14 @@ fn lookup_metadata<'a>(
 }
 
 /// Approximate the bytes the request expands to as `KafkaMetricRow`s: every
-/// sample becomes a row carrying a clone of its series' label data plus fixed
-/// per-row overhead. Wire size bounds neither — a zero-valued `Sample` is 2
-/// wire bytes, and one fat label set is encoded once but cloned per sample —
-/// so this is checked against a multiple of the body limit before any row is
-/// built. Also keeps the single Kafka message the batch becomes bounded.
+/// sample becomes a row carrying a clone of its series' label data, its declared
+/// metadata unit, plus fixed per-row overhead. Wire size bounds none of these —
+/// a zero-valued `Sample` is 2 wire bytes, and one fat label set or a fat
+/// `MetricMetadata.unit` is encoded once but cloned per sample — so this is
+/// checked against a multiple of the body limit before any row is built. Also
+/// keeps the single Kafka message the batch becomes bounded.
 pub fn estimate_expanded_bytes(req: &WriteRequest) -> u64 {
+    let metadata = build_metadata_map(&req.metadata);
     req.timeseries
         .iter()
         .map(|series| {
@@ -242,7 +251,17 @@ pub fn estimate_expanded_bytes(req: &WriteRequest) -> u64 {
                 .iter()
                 .map(|l| (l.name.len() + l.value.len()) as u64)
                 .sum();
-            (series.samples.len() as u64) * (ROW_OVERHEAD_BYTES + label_bytes)
+            // The declared unit is cloned into every row (see `write_request_to_
+            // kafka_rows`), so it must be part of the per-row cost — otherwise a
+            // fat unit plus many compact samples slips under the cap and only
+            // explodes at row-build time.
+            let unit_bytes = series
+                .labels
+                .iter()
+                .find(|l| l.name == METRIC_NAME_LABEL)
+                .and_then(|l| lookup_metadata(&metadata, &l.value))
+                .map_or(0, |(_, unit)| unit.len() as u64);
+            (series.samples.len() as u64) * (ROW_OVERHEAD_BYTES + label_bytes + unit_bytes)
         })
         .sum()
 }

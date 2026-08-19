@@ -594,3 +594,33 @@ fn estimates_expansion_of_many_samples_and_fat_labels() {
     };
     assert!(estimate_expanded_bytes(&label_bomb) > 16 * 2 * 1024 * 1024);
 }
+
+/// A fat declared `MetricMetadata.unit` is cloned into every row, so it must
+/// count toward the expansion estimate. Without it, ~100k compact samples plus
+/// a ~1 MiB unit estimate to only ~28 MiB (under the 16x * 2 MiB cap) yet blow
+/// up to hundreds of GB at row-build time.
+#[test]
+fn estimates_expansion_of_fat_metadata_unit() {
+    use capture_logs::endpoints::prometheus::estimate_expanded_bytes;
+
+    let compact_samples: Vec<Sample> = (0..100_000)
+        .map(|_| Sample {
+            value: 1.0,
+            timestamp: 0,
+        })
+        .collect();
+    let req = WriteRequest {
+        timeseries: vec![series(
+            vec![label("__name__", "requests_total"), label("job", "api")],
+            compact_samples,
+        )],
+        metadata: vec![MetricMetadata {
+            r#type: MetricType::Counter as i32,
+            metric_family_name: "requests_total".to_string(),
+            help: String::new(),
+            unit: "u".repeat(1024 * 1024),
+        }],
+    };
+
+    assert!(estimate_expanded_bytes(&req) > 16 * 2 * 1024 * 1024);
+}
