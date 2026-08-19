@@ -24,6 +24,112 @@ export function latestFailingRowsQuery(runs: DataQualityCheckRunApi[]): string |
     return runs.find((run) => run.compiled_query)?.compiled_query || null
 }
 
+export type SuiteRunOutcome = 'empty' | 'errored' | 'warning' | 'success'
+
+/** What a finished run amounts to. A 'failed' suite that failed no check errored on its own way in. */
+export function suiteRunOutcome(suiteRun: DataQualitySuiteRunApi): SuiteRunOutcome {
+    if (suiteRun.status === 'empty') {
+        return 'empty'
+    }
+    if (suiteRun.status === 'failed' && !suiteRun.checks_failed) {
+        return 'errored'
+    }
+    return suiteRun.checks_failed || suiteRun.checks_errored ? 'warning' : 'success'
+}
+
+interface SuiteRunPollCache {
+    pollElapsedMs: number
+    disposables: {
+        add: (create: () => () => void, key: string) => void
+        dispose: (key: string) => void
+        isDisposed: boolean
+    }
+}
+
+interface SuiteRunPollActions {
+    finishSuiteRun: (suiteRun: DataQualitySuiteRunApi) => unknown
+    scheduleSuiteRunPoll: () => unknown
+    pollActiveSuiteRun: () => unknown
+    setPollTimedOut: () => unknown
+}
+
+interface SuiteRunPollListeners {
+    setActiveSuiteRun: (payload: { suiteRun: DataQualitySuiteRunApi | null }) => void
+    scheduleSuiteRunPoll: () => void
+    pollActiveSuiteRun: () => Promise<void>
+}
+
+/**
+ * The three listeners that drive a suite run to its terminal state, for a logic that supplies its
+ * own retrieve. Both surfaces poll the same way against different endpoints, so the schedule, the
+ * backoff and the timeout live here rather than in each logic.
+ */
+export function suiteRunPollListeners({
+    retrieve,
+    cache: untypedCache,
+    values,
+    actions,
+}: {
+    retrieve: (suiteRunId: string) => Promise<DataQualitySuiteRunApi>
+    // kea types `cache` as Record<string, any>, so the shape this needs is asserted once here
+    // rather than at both call sites.
+    cache: Record<string, any>
+    values: { activeSuiteRun: DataQualitySuiteRunApi | null }
+    actions: SuiteRunPollActions
+}): SuiteRunPollListeners {
+    const cache = untypedCache as SuiteRunPollCache
+    return {
+        setActiveSuiteRun: ({ suiteRun }: { suiteRun: DataQualitySuiteRunApi | null }): void => {
+            cache.disposables.dispose('suiteRunPoll')
+            cache.pollElapsedMs = 0
+            if (!suiteRun) {
+                return
+            }
+            if (isTerminalSuiteRun(suiteRun)) {
+                actions.finishSuiteRun(suiteRun)
+                return
+            }
+            actions.scheduleSuiteRunPoll()
+        },
+        scheduleSuiteRunPoll: (): void => {
+            const delay = pollDelayMs(cache.pollElapsedMs)
+            cache.disposables.add(() => {
+                const timeoutId = setTimeout(() => {
+                    cache.pollElapsedMs += delay
+                    actions.pollActiveSuiteRun()
+                }, delay)
+                return () => clearTimeout(timeoutId)
+            }, 'suiteRunPoll')
+        },
+        pollActiveSuiteRun: async (): Promise<void> => {
+            const running = values.activeSuiteRun
+            if (!running) {
+                return
+            }
+            let polled: DataQualitySuiteRunApi
+            try {
+                polled = await retrieve(running.id)
+            } catch {
+                // A transient failure mid-run is not worth a toast; the next poll retries.
+                actions.scheduleSuiteRunPoll()
+                return
+            }
+            if (cache.disposables.isDisposed) {
+                return
+            }
+            if (isTerminalSuiteRun(polled)) {
+                actions.finishSuiteRun(polled)
+                return
+            }
+            if (cache.pollElapsedMs >= POLL_TIMEOUT_MS) {
+                actions.setPollTimedOut()
+                return
+            }
+            actions.scheduleSuiteRunPoll()
+        },
+    }
+}
+
 export function suiteRunSummary(suiteRun: DataQualitySuiteRunApi): string {
     const outcomes: [number, string][] = [
         [suiteRun.checks_passed, 'passed'],
