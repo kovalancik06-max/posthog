@@ -75,10 +75,13 @@ _add_gitcfg() {
     # would add a deny-write that breaks those writes.
     case "$_p" in "$project"/* | "$mainrepo"/*) return 0 ;; esac
     gitcfg_targets+=("$_p")
-    if [[ -L "$_p" ]]; then
-        _resolved="$(/usr/bin/readlink -f "$_p" 2>/dev/null || true)"
-        [[ -n "$_resolved" && "$_resolved" != "$_p" ]] && gitcfg_targets+=("$_resolved")
-    fi
+    # Seatbelt matches physical paths, so also allow the config's canonical path. The
+    # symlink git followed can be the config file itself or any ancestor directory
+    # (~/.config -> ~/.dotfiles/config leaves the file regular), so canonicalize the
+    # whole path with readlink -f, which covers the leaf-symlink case as a subset,
+    # rather than testing only the leaf with -L.
+    _resolved="$(/usr/bin/readlink -f "$_p" 2>/dev/null || true)"
+    [[ -n "$_resolved" && "$_resolved" != "$_p" ]] && gitcfg_targets+=("$_resolved")
 }
 _gitcfg_listed=0
 if command -v git >/dev/null 2>&1; then
