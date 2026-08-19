@@ -520,6 +520,9 @@ jobs:
                       "${SPLIT_GRANULARITY[@]}" \
                       --reruns 2 --reruns-delay 1 \
                       -r fEsxX \
+                      # Call-only times so the timing-update workflow's migration-tax corrector
+                      # sees the same setup-free signal it gets from the backend segments.
+                      -o junit_duration_report=call \
                       --junitxml=junit-dagster-${{ matrix.group }}.xml
 
             - name: Upload test results
