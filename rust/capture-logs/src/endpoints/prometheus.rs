@@ -6,11 +6,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
+use metrics::counter;
 use prometheus_rw_proto::prometheus::v1::{metric_metadata::MetricType, WriteRequest};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::json;
-use tracing::{debug, error, instrument};
+use tracing::{debug, error, instrument, warn};
 use uuid::Uuid;
 
 use crate::authorizer::Signal;
@@ -80,6 +81,7 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
 
     let mut rows = Vec::new();
     let mut timestamps_overridden = 0u64;
+    let mut dropped_series = 0u64;
 
     for series in req.timeseries {
         let mut metric_name = String::new();
@@ -113,6 +115,15 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
 
         // A series with no metric name is unusable; skip it.
         if metric_name.is_empty() {
+            continue;
+        }
+
+        // The vendored v1 proto deliberately skips native-histogram fields, so a
+        // native-histogram series decodes to labels with no float samples and
+        // yields no rows. Count it rather than let the whole request 204 as if
+        // nothing were lost — the sender would otherwise drop the batch silently.
+        if series.samples.is_empty() {
+            dropped_series += 1;
             continue;
         }
 
@@ -166,6 +177,13 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
                 series_fingerprint,
             });
         }
+    }
+
+    if dropped_series > 0 {
+        counter!("capture_metrics_remote_write_dropped_series").increment(dropped_series);
+        warn!(
+            "Dropped {dropped_series} remote-write series with no ingestable samples (native histograms are not yet supported)"
+        );
     }
 
     (rows, timestamps_overridden)
