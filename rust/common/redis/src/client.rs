@@ -119,6 +119,10 @@ struct DialSlot<C> {
     dialing: bool,
     retry_after: Option<std::time::Instant>,
     consecutive_timeouts: u32,
+    /// When the last counted timeout was observed. Commands that started
+    /// before this instant belong to the same timeout wave and don't extend
+    /// the streak.
+    last_timeout_at: Option<std::time::Instant>,
 }
 
 enum Acquire<C> {
@@ -139,6 +143,7 @@ impl<C: Clone> DialSlot<C> {
             dialing: false,
             retry_after: None,
             consecutive_timeouts: 0,
+            last_timeout_at: None,
         }
     }
 
@@ -161,6 +166,7 @@ impl<C: Clone> DialSlot<C> {
         self.generation += 1;
         self.retry_after = None;
         self.consecutive_timeouts = 0;
+        self.last_timeout_at = None;
         self.generation
     }
 
@@ -178,6 +184,7 @@ impl<C: Clone> DialSlot<C> {
         if self.generation == generation && self.conn.is_some() {
             self.conn = None;
             self.consecutive_timeouts = 0;
+            self.last_timeout_at = None;
             self.retry_after = Some(now + cooldown);
         }
     }
@@ -187,15 +194,30 @@ impl<C: Clone> DialSlot<C> {
     fn note_success(&mut self, generation: u64) {
         if self.generation == generation {
             self.consecutive_timeouts = 0;
+            self.last_timeout_at = None;
         }
     }
 
     /// A command on `generation` timed out; invalidate only once
-    /// [`TIMEOUT_INVALIDATE_THRESHOLD`] timeouts land in a row.
-    fn note_timeout(&mut self, generation: u64, now: std::time::Instant, cooldown: Duration) {
+    /// [`TIMEOUT_INVALIDATE_THRESHOLD`] timeouts land in a row. A timeout
+    /// extends the streak only when its command started after the previously
+    /// counted timeout: cymbal fans out hundreds of concurrent commands, so
+    /// one latency spike times out a whole wave at once, and that wave is one
+    /// data point about the connection, not a streak.
+    fn note_timeout(
+        &mut self,
+        generation: u64,
+        started_at: std::time::Instant,
+        now: std::time::Instant,
+        cooldown: Duration,
+    ) {
         if self.generation != generation || self.conn.is_none() {
             return;
         }
+        if self.last_timeout_at.is_some_and(|last| started_at <= last) {
+            return;
+        }
+        self.last_timeout_at = Some(now);
         self.consecutive_timeouts += 1;
         if self.consecutive_timeouts >= TIMEOUT_INVALIDATE_THRESHOLD {
             self.invalidate(generation, now, cooldown);
@@ -252,13 +274,16 @@ impl SelfHealingConnection {
         Fut: std::future::Future<Output = RedisResult<T>>,
     {
         let (conn, generation) = self.current().await?;
+        let started_at = std::time::Instant::now();
         let result = call(conn).await;
         let now = std::time::Instant::now();
         let mut slot = self.slot.lock().unwrap();
         match &result {
             Err(e) => match classify_failure(e) {
                 FailureClass::Hard => slot.invalidate(generation, now, DIAL_COOLDOWN),
-                FailureClass::Timeout => slot.note_timeout(generation, now, DIAL_COOLDOWN),
+                FailureClass::Timeout => {
+                    slot.note_timeout(generation, started_at, now, DIAL_COOLDOWN)
+                }
                 FailureClass::None => slot.note_success(generation),
             },
             Ok(value) if has_role_error(value) => slot.invalidate(generation, now, DIAL_COOLDOWN),
@@ -1203,33 +1228,60 @@ mod tests {
             assert_eq!(classify_failure(&app_error), FailureClass::None);
         }
 
-        // Only a streak of timeouts (a half-dead socket) invalidates; a
-        // success in between proves the connection healthy and resets the
-        // streak, and stale-generation timeouts don't count against a
-        // replacement connection.
+        // Only a streak of sequential timeouts (a half-dead socket)
+        // invalidates; a success in between proves the connection healthy and
+        // resets the streak, and stale-generation timeouts don't count
+        // against a replacement connection.
         #[test]
         fn timeouts_invalidate_only_after_consecutive_streak() {
-            let now = Instant::now();
+            let t = |ms: u64| Instant::now() + Duration::from_millis(ms);
             let mut slot = DialSlot::new("a");
 
-            for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD - 1 {
-                slot.note_timeout(0, now, COOLDOWN);
-                assert!(matches!(slot.acquire(now), Acquire::Ready("a", 0)));
-            }
+            // Sequential timeouts: each command starts after the previous
+            // timeout was counted.
+            slot.note_timeout(0, t(0), t(100), COOLDOWN);
+            slot.note_timeout(0, t(150), t(250), COOLDOWN);
+            assert!(matches!(slot.acquire(t(250)), Acquire::Ready("a", 0)));
             slot.note_success(0);
-            for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD - 1 {
-                slot.note_timeout(0, now, COOLDOWN);
-                assert!(matches!(slot.acquire(now), Acquire::Ready("a", 0)));
-            }
-            slot.note_timeout(0, now, COOLDOWN);
-            assert!(matches!(slot.acquire(now + COOLDOWN), Acquire::Dial));
+            slot.note_timeout(0, t(300), t(400), COOLDOWN);
+            slot.note_timeout(0, t(450), t(550), COOLDOWN);
+            assert!(matches!(slot.acquire(t(550)), Acquire::Ready("a", 0)));
+            slot.note_timeout(0, t(600), t(700), COOLDOWN);
+            assert!(matches!(slot.acquire(t(700) + COOLDOWN), Acquire::Dial));
 
             slot.dialing = false;
             let generation = slot.install("b");
-            for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD {
-                slot.note_timeout(0, now, COOLDOWN);
+            slot.note_timeout(0, t(800), t(900), COOLDOWN);
+            slot.note_timeout(0, t(950), t(1050), COOLDOWN);
+            slot.note_timeout(0, t(1100), t(1200), COOLDOWN);
+            assert!(matches!(slot.acquire(t(1200)), Acquire::Ready("b", g) if g == generation));
+        }
+
+        // Hundreds of concurrent commands time out together when one latency
+        // spike lands; that wave is one streak point, not an instant
+        // invalidation.
+        #[test]
+        fn overlapping_timeout_wave_counts_once() {
+            let t = |ms: u64| Instant::now() + Duration::from_millis(ms);
+            let mut slot = DialSlot::new("a");
+
+            // A wave: every command started before the first timeout was
+            // observed at t(100).
+            for _ in 0..10 {
+                slot.note_timeout(0, t(0), t(100), COOLDOWN);
             }
-            assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == generation));
+            assert!(matches!(slot.acquire(t(100)), Acquire::Ready("a", 0)));
+
+            // Two more waves, each started after the previous counted
+            // timeout, complete the streak.
+            for _ in 0..10 {
+                slot.note_timeout(0, t(150), t(250), COOLDOWN);
+            }
+            assert!(matches!(slot.acquire(t(250)), Acquire::Ready("a", 0)));
+            for _ in 0..10 {
+                slot.note_timeout(0, t(300), t(400), COOLDOWN);
+            }
+            assert!(matches!(slot.acquire(t(400) + COOLDOWN), Acquire::Dial));
         }
 
         // Server errors cross ConnectionLike as Ok(Value::ServerError), not
