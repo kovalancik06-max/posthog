@@ -30,15 +30,16 @@ pub struct RedisClient<C = MultiplexedConnection> {
 pub type SelfHealingRedisClient = RedisClient<SelfHealingConnection>;
 
 /// A `ConnectionLike` that lazily redials its `MultiplexedConnection` after a
-/// connection-level failure. Each command clones the current connection; when
-/// a command fails with a dropped/IO/timeout error the shared slot is cleared,
-/// and a later command dials a fresh connection (bounded by the configured
-/// connection timeout). Redials are single-flight: while one caller dials,
-/// concurrent commands fail fast instead of stampeding Redis with connection
-/// attempts. Each installed connection carries a generation, so a straggling
-/// error from a dead connection cannot evict a newer healthy one. Same
-/// drop-and-rebuild approach as `common_limiters::custom_key_source`, packaged
-/// as a connection so the whole `Client` surface gets it.
+/// connection-level failure. Each command clones the current connection; a
+/// hard failure (dropped/IO/READONLY) clears the shared slot immediately,
+/// response timeouts clear it only after several in a row, and a later
+/// command dials a fresh connection (bounded by the configured connection
+/// timeout). Redials are single-flight: while one caller dials, concurrent
+/// commands fail fast instead of stampeding Redis with connection attempts.
+/// Each installed connection carries a generation, so a straggling error from
+/// a dead connection cannot evict a newer healthy one. Same drop-and-rebuild
+/// approach as `common_limiters::custom_key_source`, packaged as a connection
+/// so the whole `Client` surface gets it.
 #[derive(Clone)]
 pub struct SelfHealingConnection {
     client: redis::Client,
@@ -47,16 +48,34 @@ pub struct SelfHealingConnection {
     slot: Arc<Mutex<DialSlot<MultiplexedConnection>>>,
 }
 
-fn is_connection_error(e: &RedisError) -> bool {
-    // Timeouts count: a half-dead socket (e.g. a proxied connection whose
-    // backend vanished) surfaces as response timeouts, never as a drop.
-    // ReadOnly counts too: after a failover the old primary can stay alive as
-    // a replica, and only a redial (re-resolving the primary endpoint) heals
-    // the writes.
-    e.is_connection_dropped()
-        || e.is_io_error()
-        || e.is_timeout()
-        || e.kind() == redis::ErrorKind::ReadOnly
+/// How a failed command affects the shared connection slot.
+#[derive(Debug, PartialEq)]
+enum FailureClass {
+    /// The connection is dead or pointing at the wrong node: redial now.
+    /// ReadOnly counts because after a failover the old primary can stay
+    /// alive as a replica, and only a redial (re-resolving the primary
+    /// endpoint) heals the writes.
+    Hard,
+    /// A response timeout is ambiguous: it can mean a half-dead socket (e.g.
+    /// a proxied connection whose backend vanished, which never surfaces as
+    /// a drop) or just a slow-but-healthy Redis. Redialing on every timeout
+    /// would churn connections exactly when Redis is under load, so only
+    /// repeated timeouts trigger a redial.
+    Timeout,
+    /// Application-level error: the connection proved it works.
+    None,
+}
+
+fn classify_failure(e: &RedisError) -> FailureClass {
+    // Timeouts first: a response timeout surfaces as an IO error (TimedOut),
+    // so the Hard IO check below would otherwise swallow it.
+    if e.is_timeout() {
+        return FailureClass::Timeout;
+    }
+    if e.is_connection_dropped() || e.is_io_error() || e.kind() == redis::ErrorKind::ReadOnly {
+        return FailureClass::Hard;
+    }
+    FailureClass::None
 }
 
 /// Server errors cross the `ConnectionLike` boundary as `Ok(Value::ServerError)`
@@ -84,14 +103,21 @@ fn value_has_readonly_error(value: &Value) -> bool {
 /// instead of one per command.
 const DIAL_COOLDOWN: Duration = Duration::from_secs(1);
 
+/// How many consecutive response timeouts (with no success in between) it
+/// takes to treat the connection as dead. A half-dead socket recovers this
+/// many response timeouts later; an isolated timeout on a slow Redis keeps
+/// the connection.
+const TIMEOUT_INVALIDATE_THRESHOLD: u32 = 3;
+
 /// Connection slot state shared by all clones of a [`SelfHealingConnection`].
-/// Kept generic and lock-free so the single-flight, generation, and cooldown
-/// rules are unit-testable without a Redis.
+/// Kept generic and lock-free so the single-flight, generation, cooldown, and
+/// timeout-threshold rules are unit-testable without a Redis.
 struct DialSlot<C> {
     conn: Option<C>,
     generation: u64,
     dialing: bool,
     retry_after: Option<std::time::Instant>,
+    consecutive_timeouts: u32,
 }
 
 enum Acquire<C> {
@@ -111,6 +137,7 @@ impl<C: Clone> DialSlot<C> {
             generation: 0,
             dialing: false,
             retry_after: None,
+            consecutive_timeouts: 0,
         }
     }
 
@@ -132,6 +159,7 @@ impl<C: Clone> DialSlot<C> {
         self.conn = Some(conn);
         self.generation += 1;
         self.retry_after = None;
+        self.consecutive_timeouts = 0;
         self.generation
     }
 
@@ -145,6 +173,28 @@ impl<C: Clone> DialSlot<C> {
     fn invalidate(&mut self, generation: u64) {
         if self.generation == generation {
             self.conn = None;
+            self.consecutive_timeouts = 0;
+        }
+    }
+
+    /// A command on `generation` completed (any reply, including application
+    /// errors): the connection works, reset the timeout streak.
+    fn note_success(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.consecutive_timeouts = 0;
+        }
+    }
+
+    /// A command on `generation` timed out; invalidate only once
+    /// [`TIMEOUT_INVALIDATE_THRESHOLD`] timeouts land in a row.
+    fn note_timeout(&mut self, generation: u64) {
+        if self.generation != generation || self.conn.is_none() {
+            return;
+        }
+        self.consecutive_timeouts += 1;
+        if self.consecutive_timeouts >= TIMEOUT_INVALIDATE_THRESHOLD {
+            self.conn = None;
+            self.consecutive_timeouts = 0;
         }
     }
 }
@@ -199,13 +249,17 @@ impl SelfHealingConnection {
     {
         let (conn, generation) = self.current().await?;
         let result = call(conn).await;
-        let stale = match &result {
-            Err(e) => is_connection_error(e),
-            Ok(value) => has_role_error(value),
-        };
-        if stale {
-            self.slot.lock().unwrap().invalidate(generation);
+        let mut slot = self.slot.lock().unwrap();
+        match &result {
+            Err(e) => match classify_failure(e) {
+                FailureClass::Hard => slot.invalidate(generation),
+                FailureClass::Timeout => slot.note_timeout(generation),
+                FailureClass::None => slot.note_success(generation),
+            },
+            Ok(value) if has_role_error(value) => slot.invalidate(generation),
+            Ok(_) => slot.note_success(generation),
         }
+        drop(slot);
         result
     }
 }
@@ -1102,14 +1156,59 @@ mod tests {
             assert!(matches!(slot.acquire(Instant::now()), Acquire::Dial));
         }
 
-        // Failover can demote a still-live node to a replica; READONLY replies
-        // must trigger a redial or writes fail forever.
+        // Failover can demote a still-live node to a replica: READONLY must
+        // redial immediately. A response timeout is ambiguous (slow Redis vs
+        // half-dead socket) and surfaces as an IO error, so it must classify
+        // as Timeout, not Hard — otherwise one slow command over cymbal's
+        // 100 ms budget churns a healthy connection.
         #[test]
-        fn readonly_counts_as_connection_error() {
+        fn failures_classify_by_recovery_action() {
             let readonly = RedisError::from((redis::ErrorKind::ReadOnly, "READONLY"));
-            assert!(is_connection_error(&readonly));
+            assert_eq!(classify_failure(&readonly), FailureClass::Hard);
+
+            let dropped = RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ));
+            assert_eq!(classify_failure(&dropped), FailureClass::Hard);
+
+            let timeout = RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ));
+            assert_eq!(classify_failure(&timeout), FailureClass::Timeout);
+
             let app_error = RedisError::from((redis::ErrorKind::TypeError, "WRONGTYPE"));
-            assert!(!is_connection_error(&app_error));
+            assert_eq!(classify_failure(&app_error), FailureClass::None);
+        }
+
+        // Only a streak of timeouts (a half-dead socket) invalidates; a
+        // success in between proves the connection healthy and resets the
+        // streak, and stale-generation timeouts don't count against a
+        // replacement connection.
+        #[test]
+        fn timeouts_invalidate_only_after_consecutive_streak() {
+            let now = Instant::now();
+            let mut slot = DialSlot::new("a");
+
+            for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD - 1 {
+                slot.note_timeout(0);
+                assert!(matches!(slot.acquire(now), Acquire::Ready("a", 0)));
+            }
+            slot.note_success(0);
+            for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD - 1 {
+                slot.note_timeout(0);
+                assert!(matches!(slot.acquire(now), Acquire::Ready("a", 0)));
+            }
+            slot.note_timeout(0);
+            assert!(matches!(slot.acquire(now), Acquire::Dial));
+
+            slot.dialing = false;
+            let generation = slot.install("b");
+            for _ in 0..TIMEOUT_INVALIDATE_THRESHOLD {
+                slot.note_timeout(0);
+            }
+            assert!(matches!(slot.acquire(now), Acquire::Ready("b", g) if g == generation));
         }
 
         // Server errors cross ConnectionLike as Ok(Value::ServerError), not
