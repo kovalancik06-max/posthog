@@ -624,3 +624,74 @@ fn estimates_expansion_of_fat_metadata_unit() {
 
     assert!(estimate_expanded_bytes(&req) > 16 * 2 * 1024 * 1024);
 }
+
+/// Pins the row builder's name resolution: its label loop reassigns on every
+/// `__name__`, so the *last* one wins. The expansion estimate must agree, which
+/// the next test guards.
+#[test]
+fn builder_resolves_unit_from_the_last_metric_name_label() {
+    let req = WriteRequest {
+        timeseries: vec![series(
+            vec![label("__name__", "first"), label("__name__", "second")],
+            vec![Sample {
+                value: 1.0,
+                timestamp: now_ms(),
+            }],
+        )],
+        metadata: vec![
+            MetricMetadata {
+                r#type: MetricType::Gauge as i32,
+                metric_family_name: "first".to_string(),
+                help: String::new(),
+                unit: "bytes".to_string(),
+            },
+            MetricMetadata {
+                r#type: MetricType::Gauge as i32,
+                metric_family_name: "second".to_string(),
+                help: String::new(),
+                unit: "seconds".to_string(),
+            },
+        ],
+    };
+
+    let (rows, _) = write_request_to_kafka_rows(req);
+
+    assert_eq!(rows[0].metric_name, "second");
+    assert_eq!(rows[0].unit, "seconds");
+}
+
+/// A duplicate `__name__` must not hide a fat unit from the expansion cap. The
+/// builder clones the unit of the *last* name into every row, so an estimate
+/// that resolves only the first name under-counts by an attacker-chosen amount
+/// and lets the payload through to explode at row-build time.
+/// Estimate-only on purpose: actually building these rows is the OOM.
+#[test]
+fn duplicate_metric_name_cannot_hide_a_fat_unit_from_the_cap() {
+    use capture_logs::endpoints::prometheus::estimate_expanded_bytes;
+
+    const SAMPLES: usize = 10_000;
+    let fat_unit = "u".repeat(512 * 1024);
+    let req = WriteRequest {
+        timeseries: vec![series(
+            vec![label("__name__", "unmatched"), label("__name__", "fat")],
+            vec![
+                Sample {
+                    value: 0.0,
+                    timestamp: 0,
+                };
+                SAMPLES
+            ],
+        )],
+        metadata: vec![MetricMetadata {
+            r#type: MetricType::Gauge as i32,
+            metric_family_name: "fat".to_string(),
+            help: String::new(),
+            unit: fat_unit.clone(),
+        }],
+    };
+
+    assert!(
+        estimate_expanded_bytes(&req) >= (SAMPLES * fat_unit.len()) as u64,
+        "estimate must include the unit the builder will clone per row"
+    );
+}

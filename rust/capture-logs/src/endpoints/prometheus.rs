@@ -7,7 +7,9 @@ use axum::Json;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use metrics::counter;
-use prometheus_rw_proto::prometheus::v1::{metric_metadata::MetricType, MetricMetadata, WriteRequest};
+use prometheus_rw_proto::prometheus::v1::{
+    metric_metadata::MetricType, MetricMetadata, WriteRequest,
+};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::json;
@@ -254,13 +256,18 @@ pub fn estimate_expanded_bytes(req: &WriteRequest) -> u64 {
             // The declared unit is cloned into every row (see `write_request_to_
             // kafka_rows`), so it must be part of the per-row cost — otherwise a
             // fat unit plus many compact samples slips under the cap and only
-            // explodes at row-build time.
+            // explodes at row-build time. Take the largest candidate rather than
+            // one specific `__name__` label: nothing rejects a series carrying
+            // several, the builder's loop keeps the last, and an estimate that
+            // resolved a different one would under-count by the whole unit.
             let unit_bytes = series
                 .labels
                 .iter()
-                .find(|l| l.name == METRIC_NAME_LABEL)
-                .and_then(|l| lookup_metadata(&metadata, &l.value))
-                .map_or(0, |(_, unit)| unit.len() as u64);
+                .filter(|l| l.name == METRIC_NAME_LABEL)
+                .filter_map(|l| lookup_metadata(&metadata, &l.value))
+                .map(|(_, unit)| unit.len() as u64)
+                .max()
+                .unwrap_or(0);
             (series.samples.len() as u64) * (ROW_OVERHEAD_BYTES + label_bytes + unit_bytes)
         })
         .sum()
