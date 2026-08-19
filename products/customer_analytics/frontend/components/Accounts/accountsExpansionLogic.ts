@@ -10,9 +10,7 @@ export type AccountExpansionTab =
     | 'usage'
     | 'spend'
     | 'opportunities'
-    | 'summaries'
-    | 'support_tickets'
-    | 'email_threads'
+    | 'conversations'
     | 'meetings'
     | 'event_stream'
 
@@ -23,9 +21,7 @@ export const ACCOUNT_EXPANSION_TABS: AccountExpansionTab[] = [
     'usage',
     'spend',
     'opportunities',
-    'summaries',
-    'support_tickets',
-    'email_threads',
+    'conversations',
     'meetings',
     'event_stream',
 ]
