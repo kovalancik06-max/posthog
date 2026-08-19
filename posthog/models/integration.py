@@ -6,7 +6,7 @@ import base64
 import hashlib
 import secrets
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, NoReturn, Optional, Self, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -42,7 +42,6 @@ from prometheus_client import Counter
 from requests.auth import HTTPBasicAuth
 from rest_framework.exceptions import ValidationError
 from rest_framework.request import Request
-from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
@@ -50,6 +49,8 @@ from posthog.cache_utils import cache_for
 from posthog.credentials import AWSKeyPair
 from posthog.egress.github.transport import github_request
 from posthog.egress.limiter.policies import Priority
+from posthog.egress.slack.client import SlackWebClient as WebClient
+from posthog.egress.slack.observability import record_slack_api_response
 from posthog.exceptions_capture import capture_exception
 from posthog.helpers.encrypted_fields import FERNET_TOKEN_PREFIX, EncryptedJSONField
 from posthog.models.github_integration_base import GitHubIntegrationBase, GitHubIntegrationError
@@ -307,6 +308,12 @@ def oauth_refresh_failure_reason(status_code: int, body: dict, kind: str | None 
     # `BAD_REFRESH_TOKEN` responses do carry `"error": "invalid_grant"` and need no special case.
     if kind == "hubspot" and status_code < 500 and body.get("status") == "BAD_HUB":
         return REFRESH_FAILURE_REASON_INVALID_GRANT
+    # Meta Graph nests its error as an object (`{"error": {"code": 190, ...}}`) and never
+    # sends the `invalid_grant` string. Code 190 means the access token is dead (password
+    # change, checkpoint, expiry, revocation). Without this mapping, a revoked Meta token
+    # classifies as `other`. Meta rate limits use codes 4, 17, and 32, which do not match.
+    if kind in ("meta-ads", "instagram") and status_code < 500 and isinstance(error, dict) and error.get("code") == 190:
+        return REFRESH_FAILURE_REASON_INVALID_GRANT
     # Transient throttling, not a credential problem: the backoff cap synchronises failed
     # integrations into retry herds that can trip a provider's per-second limit and take
     # healthy refreshes in the same second down with them.
@@ -505,15 +512,14 @@ def _raise_oauth_validation_error(kind: str, res: requests.Response) -> NoReturn
 
 ERROR_TOKEN_REFRESH_FAILED = "TOKEN_REFRESH_FAILED"
 
-# Graph API version the Instagram OAuth dialog, token exchange and refresh are pinned to. Kept in
-# step with the warehouse Instagram source's `default_version`, which calls the same Graph version.
-INSTAGRAM_GRAPH_API_VERSION = "v23.0"
-
 # Instagram API with Facebook Login: the professional account is reached through the Facebook Page
-# it is linked to, so the grant needs the page permissions as well as the Instagram ones.
+# it is linked to, so the grant needs the page permissions as well as the Instagram ones. Meta
+# replaced the legacy `instagram_*` permission names with `instagram_business_*`; the old names are
+# rejected at the OAuth dialog ("This app needs at least one supported permission").
 # https://developers.facebook.com/docs/instagram-platform/instagram-api-with-facebook-login
 INSTAGRAM_OAUTH_SCOPE = (
-    "instagram_basic instagram_manage_insights instagram_manage_comments pages_show_list pages_read_engagement"
+    "instagram_business_basic instagram_business_manage_insights instagram_business_manage_comments"
+    " pages_show_list pages_read_engagement"
 )
 
 
@@ -599,6 +605,7 @@ class Integration(models.Model):
         TIKTOK_ADS = "tiktok-ads"
         TWILIO = "twilio"
         VERCEL = "vercel"
+        YOUTUBE_ANALYTICS = "youtube-analytics"
 
     team = models.ForeignKey("Team", on_delete=models.CASCADE)
 
@@ -633,6 +640,7 @@ class Integration(models.Model):
                 fields=["team", "kind", "integration_id"], name="posthog_integration_kind_id_unique"
             )
         ]
+        indexes = [models.Index(fields=["kind", "integration_id"], name="posthog_integration_kind_ext")]
 
     @property
     def display_name(self) -> str:
@@ -721,12 +729,12 @@ def aget_integration_by_id(integration_id: str, team_id: int) -> Integration | N
     return Integration.objects.get(id=integration_id, team_id=team_id)
 
 
-@dataclass
+@frozen
 class OauthConfig:
     authorize_url: str
     token_url: str
     client_id: str
-    client_secret: str
+    client_secret: str = field(repr=False)
     scope: str
     id_path: str
     name_path: str
@@ -735,7 +743,7 @@ class OauthConfig:
     token_info_config_fields: list[str] | None = None
     additional_authorize_params: dict[str, str] | None = None
     client_id_fallback: str | None = None
-    client_secret_fallback: str | None = None
+    client_secret_fallback: str | None = field(default=None, repr=False)
     # When true, the authorize/token-exchange flow uses PKCE (RFC 7636, S256)
     pkce: bool = False
     # When set, disconnecting the integration also revokes the grant at the provider
@@ -881,6 +889,7 @@ class OauthIntegration:
         "pinterest-ads",
         "stripe",
         "resend",
+        "youtube-analytics",
     ]
     integration: Integration
 
@@ -899,8 +908,11 @@ class OauthIntegration:
         config = cls._build_oauth_config(kind, region)
         fallback = settings.OAUTH_CLIENT_FALLBACKS.get(kind)
         if fallback and fallback.get("client_secret"):
-            config.client_secret_fallback = fallback["client_secret"]
-            config.client_id_fallback = fallback.get("client_id") or config.client_id
+            config = replace(
+                config,
+                client_secret_fallback=fallback["client_secret"],
+                client_id_fallback=fallback.get("client_id") or config.client_id,
+            )
         return config
 
     @classmethod
@@ -1069,7 +1081,7 @@ class OauthIntegration:
                 token_url="https://oauth2.googleapis.com/token",
                 client_id=settings.GOOGLE_CALENDAR_APP_CLIENT_ID,
                 client_secret=settings.GOOGLE_CALENDAR_APP_CLIENT_SECRET,
-                scope="https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email",
+                scope="https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email",
                 id_path="sub",
                 name_path="email",
             )
@@ -1103,6 +1115,30 @@ class OauthIntegration:
                 client_id=settings.SOCIAL_AUTH_GOOGLE_OAUTH2_KEY,
                 client_secret=settings.SOCIAL_AUTH_GOOGLE_OAUTH2_SECRET,
                 scope="https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/userinfo.email",
+                id_path="sub",
+                name_path="email",
+            )
+        elif kind == "youtube-analytics":
+            if not settings.YOUTUBE_ANALYTICS_APP_CLIENT_ID or not settings.YOUTUBE_ANALYTICS_APP_CLIENT_SECRET:
+                raise NotImplementedError("YouTube Analytics app not configured")
+
+            return OauthConfig(
+                authorize_url="https://accounts.google.com/o/oauth2/v2/auth",
+                # forces the consent screen, otherwise we won't receive a refresh token
+                additional_authorize_params={"access_type": "offline", "prompt": "consent"},
+                token_info_url="https://openidconnect.googleapis.com/v1/userinfo",
+                token_info_config_fields=["sub", "email"],
+                token_url="https://oauth2.googleapis.com/token",
+                client_id=settings.YOUTUBE_ANALYTICS_APP_CLIENT_ID,
+                client_secret=settings.YOUTUBE_ANALYTICS_APP_CLIENT_SECRET,
+                # `yt-analytics.readonly` reads the reports; `youtube.readonly` lists the account's
+                # channels so the user picks one instead of hunting for its ID. Channel reports carry
+                # no revenue metrics, so `yt-analytics-monetary.readonly` is deliberately not asked for.
+                scope=(
+                    "https://www.googleapis.com/auth/yt-analytics.readonly "
+                    "https://www.googleapis.com/auth/youtube.readonly "
+                    "https://www.googleapis.com/auth/userinfo.email"
+                ),
                 id_path="sub",
                 name_path="email",
             )
@@ -1209,9 +1245,9 @@ class OauthIntegration:
             # Meta app, but the two grants request different scopes so they stay separate kinds.
             # The token response carries no account identifier, so id/name come from `/me`.
             return OauthConfig(
-                authorize_url=f"https://www.facebook.com/{INSTAGRAM_GRAPH_API_VERSION}/dialog/oauth",
-                token_url=f"https://graph.facebook.com/{INSTAGRAM_GRAPH_API_VERSION}/oauth/access_token",
-                token_info_url=f"https://graph.facebook.com/{INSTAGRAM_GRAPH_API_VERSION}/me",
+                authorize_url=f"https://www.facebook.com/{InstagramIntegration.api_version}/dialog/oauth",
+                token_url=f"https://graph.facebook.com/{InstagramIntegration.api_version}/oauth/access_token",
+                token_info_url=f"https://graph.facebook.com/{InstagramIntegration.api_version}/me",
                 token_info_config_fields=["id", "name"],
                 client_id=settings.INSTAGRAM_APP_CLIENT_ID,
                 client_secret=settings.INSTAGRAM_APP_CLIENT_SECRET,
@@ -1501,6 +1537,16 @@ class OauthIntegration:
                 # allow_redirects=False so a misconfigured/compromised token endpoint can't 30x us
                 # into resending client_secret + authorization code to another origin.
                 allow_redirects=False,
+            )
+
+        if kind == "slack":
+            record_slack_api_response(
+                res,
+                source="oauth",
+                workspace_id=None,
+                app_id="posthog",
+                method="POST",
+                endpoint="oauth.v2.access",
             )
 
         try:
@@ -2127,14 +2173,25 @@ class SlackIntegration:
 
     @property
     def client(self) -> WebClient:
-        return WebClient(self.integration.sensitive_config["access_token"])
+        return WebClient(
+            self.integration.sensitive_config["access_token"],
+            source="integration",
+            workspace_id=self.integration.integration_id,
+            app_id="posthog",
+        )
 
     def async_client(self, session: Optional["aiohttp.ClientSession"] = None) -> "AsyncWebClient":
         # slack_sdk's async client imports aiohttp at module scope; this is a models module,
         # so a top-level import would put aiohttp on the django.setup() path
-        from slack_sdk.web.async_client import AsyncWebClient  # noqa: PLC0415
+        from posthog.egress.slack.async_client import SlackAsyncWebClient  # noqa: PLC0415
 
-        return AsyncWebClient(self.integration.sensitive_config["access_token"], session=session)
+        return SlackAsyncWebClient(
+            self.integration.sensitive_config["access_token"],
+            source="integration",
+            workspace_id=self.integration.integration_id,
+            app_id="posthog",
+            session=session,
+        )
 
     def granted_scopes(self) -> frozenset[str]:
         """OAuth scopes Slack granted this install, stored on Integration.config["scope"]."""
@@ -2918,7 +2975,7 @@ class LinkedInAdsIntegration:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.integration.sensitive_config['access_token']}",
-                "LinkedIn-Version": "202508",
+                "LinkedIn-Version": "202607",
             },
             timeout=10,
         )
@@ -2933,7 +2990,7 @@ class LinkedInAdsIntegration:
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.integration.sensitive_config['access_token']}",
-                "LinkedIn-Version": "202508",
+                "LinkedIn-Version": "202607",
             },
             timeout=10,
         )
@@ -3212,7 +3269,26 @@ class LinearIntegration:
             variables={"title": title, "description": description, "teamId": linear_team_id},
         )
         linear_issue_id = dot_get(body, "data.issueCreate.issue.identifier")
+        # Linear reports failures in a 200 body; without this check a failed create would
+        # persist a reference with id None. Nothing was created, so raising is safe.
+        if body.get("errors") or not linear_issue_id:
+            raise ValidationError("Failed to create the Linear issue")
 
+        # Best-effort: the Linear issue already exists at this point, so failing the whole
+        # create over a missing back-link would produce duplicate issues on retry.
+        try:
+            self.create_attachment(linear_issue_id, attachment_url)
+        except ValidationError:
+            logger.warning("linear_issue_attachment_failed", issue_id=linear_issue_id)
+
+        return {"id": linear_issue_id}
+
+    def create_attachment(self, issue_id: str, url: str) -> None:
+        """Attach a PostHog issue link to a Linear issue (shows as a back-link in Linear).
+
+        Raises on failure: Linear reports errors in the GraphQL body with HTTP 200,
+        and the mutation itself can report success=false.
+        """
         link_attachment_query = """
         mutation AttachmentCreate($issueId: String!, $title: String!, $url: String!) {
             attachmentCreate(input: { issueId: $issueId, title: $title, url: $url }) {
@@ -3220,12 +3296,41 @@ class LinearIntegration:
             }
         }
         """
-        self.query(
+        body = self.query(
             link_attachment_query,
-            variables={"issueId": linear_issue_id, "title": "PostHog issue", "url": attachment_url},
+            variables={"issueId": issue_id, "title": "PostHog issue", "url": url},
         )
+        if body.get("errors") or not dot_get(body, "data.attachmentCreate.success"):
+            raise ValidationError("Failed to attach the PostHog link to the Linear issue")
 
-        return {"id": linear_issue_id}
+    def search_issues(self, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Search existing Linear issues by title / identifier for the link-existing flow."""
+        search_query = """
+        query SearchIssues($term: String!, $first: Int!) {
+            searchIssues(term: $term, first: $first) {
+                nodes { identifier title url }
+            }
+        }
+        """
+        body = self.query(search_query, variables={"term": query, "first": limit})
+        if body.get("errors") or dot_get(body, "data.searchIssues") is None:
+            raise ValidationError("Failed to search Linear issues")
+        nodes = dot_get(body, "data.searchIssues.nodes") or []
+        results: list[dict[str, Any]] = []
+        for node in nodes:
+            identifier = node.get("identifier")
+            if not identifier:
+                continue
+            results.append(
+                {
+                    "id": identifier,
+                    "title": node.get("title") or identifier,
+                    "url": node.get("url") or "",
+                    # Matches the shape LinearIntegration.create_issue stores.
+                    "external_context": {"id": identifier},
+                }
+            )
+        return results
 
     def query(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         response = requests.post(
@@ -3382,6 +3487,55 @@ class JiraIntegration:
 
         return {"key": issue["key"], "id": issue.get("id", "")}
 
+    def search_issues(self, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Search existing Jira issues for the link-existing flow.
+
+        Uses Jira's purpose-built issue picker endpoint, which matches on summary and
+        issue key without us having to build (and escape) a JQL string from user input.
+        """
+        cloud_id = self.cloud_id()
+        if not cloud_id:
+            raise ValidationError("Jira integration missing cloud_id - the integration may not be properly configured")
+
+        self._ensure_token_valid()
+
+        response = requests.get(
+            f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/issue/picker",
+            headers={
+                "Authorization": f"Bearer {self.integration.sensitive_config['access_token']}",
+                "Accept": "application/json",
+            },
+            # Without currentJQL the picker only returns history suggestions (issues the
+            # user recently viewed); this constant JQL makes it search all accessible issues.
+            params={"query": query, "currentJQL": "order by created DESC", "showSubTasks": "true"},
+            timeout=10,
+        )
+        if response.status_code != 200:
+            raise ValidationError(f"Failed to search Jira issues (status {response.status_code})")
+        body = response.json()
+
+        site_url = self.site_url()
+        results: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for section in body.get("sections", []) or []:
+            for issue in section.get("issues", []) or []:
+                key = issue.get("key")
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                results.append(
+                    {
+                        "id": str(issue.get("id", "")),
+                        "title": issue.get("summaryText") or issue.get("summary") or key,
+                        "url": f"{site_url}/browse/{key}" if site_url else "",
+                        # Matches the shape JiraIntegration.create_issue stores.
+                        "external_context": {"key": key, "id": str(issue.get("id", ""))},
+                    }
+                )
+                if len(results) >= limit:
+                    return results
+        return results
+
 
 # Default branches change rarely; a multi-hour TTL is plenty to avoid hitting
 # GitHub on every paginated branch request while keeping the window in which a
@@ -3396,8 +3550,8 @@ class GitHubUserAuthorization:
 
     gh_id: int
     gh_login: str
-    access_token: str
-    refresh_token: str | None
+    access_token: str = field(repr=False)
+    refresh_token: str | None = field(repr=False)
     access_token_expires_in: int | None
     refresh_token_expires_in: int | None
 
@@ -3408,7 +3562,7 @@ class GitHubInstallationAccess:
 
     installation_id: str
     installation_info: dict[str, Any]
-    access_token: str
+    access_token: str = field(repr=False)
     token_expires_at: str  # ISO datetime returned by GitHub, e.g. "2024-01-01T14:00:00Z"
     repository_selection: str
 
@@ -3700,6 +3854,58 @@ class GitHubIntegration(GitHubIntegrationBase):
         issue = response.json()
 
         return {"number": issue["number"], "repository": repository}
+
+    def search_issues(self, repository: str, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Search existing GitHub issues in a repository for the link-existing flow."""
+        repo_path = repository if "/" in repository else f"{self.organization()}/{repository}"
+        if not _is_safe_github_repo_path(repo_path):
+            raise GitHubIntegrationError(f"GitHubIntegration: invalid repository path {repo_path!r}")
+
+        # `repository` is stored bare in external_context so build_external_issue_url can re-prefix
+        # the org, matching what create_issue persists.
+        repository_name = repo_path.split("/", 1)[1]
+
+        # Quote the user's text so search syntax in it (qualifiers like repo:, operators like OR)
+        # is matched literally instead of rewriting the query, which would fill the result page
+        # with foreign matches and hide valid ones.
+        search_term = query.replace("\\", " ").replace('"', " ").strip()
+        q = f'repo:{repo_path} "{search_term}" in:title type:issue' if search_term else f"repo:{repo_path} type:issue"
+
+        response = self.api_request(
+            "GET",
+            "/search/issues",
+            endpoint="/search/issues",
+            params={"q": q, "per_page": limit},
+        )
+        if response.status_code != 200:
+            raise GitHubIntegrationError(
+                f"GitHubIntegration: failed to search issues in {repo_path}: {response.text[:300]}",
+                status_code=response.status_code,
+            )
+
+        results: list[dict[str, Any]] = []
+        for issue in response.json().get("items", []) or []:
+            number = issue.get("number")
+            if number is None:
+                continue
+            # The issues search API returns pull requests too; those aren't linkable issues.
+            if issue.get("pull_request"):
+                continue
+            # Search-syntax operators in the user's query (e.g. "foo OR bar") can escape the
+            # repo: qualifier, so drop anything that isn't actually from the chosen repository.
+            repository_url = issue.get("repository_url") or ""
+            if not repository_url.lower().endswith(f"/repos/{repo_path.lower()}"):
+                continue
+            results.append(
+                {
+                    "id": str(number),
+                    "title": issue.get("title") or f"#{number}",
+                    "url": issue.get("html_url") or "",
+                    # Matches the shape GitHubIntegration.create_issue stores.
+                    "external_context": {"repository": repository_name, "number": number},
+                }
+            )
+        return results
 
     def create_branch(self, repository: str, branch_name: str, base_branch: str | None = None) -> dict[str, Any]:
         """Create a new branch from a base branch."""
@@ -4087,6 +4293,49 @@ class GitLabIntegration:
 
         return {"issue_id": issue["iid"]}
 
+    def search_issues(self, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Search existing GitLab issues in the connected project for the link-existing flow."""
+        hostname = self.integration.config.get("hostname")
+        project_id = self.integration.config.get("project_id")
+        access_token = self.integration.sensitive_config.get("access_token")
+
+        url = f"{hostname}/api/v4/projects/{project_id}/issues"
+        allowed, error = is_url_allowed(url)
+        if not allowed:
+            raise GitLabIntegrationError(f"Invalid GitLab hostname: {error}")
+
+        params: dict[str, str | int] = {"search": query, "per_page": limit, "in": "title"}
+        response = requests.get(
+            url,
+            headers={"PRIVATE-TOKEN": access_token},
+            params=params,
+            allow_redirects=False,
+            timeout=10,
+        )
+        if response.status_code != 200:
+            raise GitLabIntegrationError(
+                f"GitLabIntegration: failed to search issues: {response.text[:300]}",
+            )
+        issues = response.json()
+        if not isinstance(issues, list):
+            return []
+
+        results: list[dict[str, Any]] = []
+        for issue in issues:
+            iid = issue.get("iid")
+            if iid is None:
+                continue
+            results.append(
+                {
+                    "id": str(iid),
+                    "title": issue.get("title") or f"#{iid}",
+                    "url": issue.get("web_url") or "",
+                    # Matches the shape GitLabIntegration.create_issue stores.
+                    "external_context": {"issue_id": iid},
+                }
+            )
+        return results
+
 
 class MetaGraphIntegration:
     """Token handling shared by the Meta Graph OAuth kinds (Meta Ads, Instagram).
@@ -4160,7 +4409,6 @@ class MetaAdsIntegration(MetaGraphIntegration):
 
 class InstagramIntegration(MetaGraphIntegration):
     kind = "instagram"
-    api_version = INSTAGRAM_GRAPH_API_VERSION
 
 
 class TwilioIntegration:
@@ -4926,25 +5174,16 @@ class S3CompatibleIntegration:
 class StripeIntegration:
     integration: Integration
 
-    # These are the scopes we'll give Stripe when creating a local OAuth App
-    # and sending them access
+    # Every endpoint services/stripe-app/src/posthog/client.ts calls, and nothing else.
+    # This token is readable by every member of the customer's Stripe account, so anything
+    # granted here is granted to all of them. Read-only by design; do not add a write scope.
     SCOPES: str = " ".join(
         [
             "customer_journey:read",
-            "query:read",
-            "conversation:read",
-            "conversation:write",
             "experiment:read",
             "feature_flag:read",
             "insight:read",
-            "organization:read",
-            "person:read",
-            "project:read",
-            "ticket:read",
-            "ticket:write",
-            "user:read",
-            "hog_flow:read",
-            "hog_flow:write",
+            "query:read",
         ]
     )
 
