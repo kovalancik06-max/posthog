@@ -54,11 +54,9 @@ function nameAndLink(logItem?: ActivityLogItem): JSX.Element {
     )
 }
 
-const errorTrackingIssueActionsMapping: Partial<
-    Record<
-        keyof ErrorTrackingRelationalIssue,
-        (change?: ActivityChange, logItem?: ActivityLogItem) => ChangeMapping | null
-    >
+const errorTrackingIssueActionsMapping: Record<
+    keyof ErrorTrackingRelationalIssue,
+    (change?: ActivityChange, logItem?: ActivityLogItem) => ChangeMapping | null
 > = {
     assignee: (change, logItem) => {
         const { before, after } = change || {}
@@ -115,6 +113,7 @@ const errorTrackingIssueActionsMapping: Partial<
 
     /** readonly / computed fields aren't described */
     id: () => null,
+    severity: () => null,
     name: () => null,
     description: () => null,
     first_seen: () => null,
