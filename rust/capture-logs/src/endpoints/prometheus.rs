@@ -82,6 +82,7 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
     let mut rows = Vec::new();
     let mut timestamps_overridden = 0u64;
     let mut dropped_series = 0u64;
+    let mut dropped_samples = 0u64;
 
     for series in req.timeseries {
         let mut metric_name = String::new();
@@ -141,6 +142,17 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
         );
 
         for sample in series.samples {
+            // Prometheus marks a series stale with a NaN payload and remote-write
+            // forwards it (vmagent emits these by default on scrape failure or
+            // series churn). The metrics pipeline has no stale-marker concept, and
+            // a non-finite value survives the storage/query path uncaught —
+            // `ifNull` never fires on NaN, and it corrupts rate/aggregate results.
+            // Drop it here, as staleness-unaware receivers do.
+            if !sample.value.is_finite() {
+                dropped_samples += 1;
+                continue;
+            }
+
             // Remote-write sample timestamps are milliseconds since the epoch.
             let raw_timestamp = Utc
                 .timestamp_millis_opt(sample.timestamp)
@@ -184,6 +196,12 @@ pub fn write_request_to_kafka_rows(req: WriteRequest) -> (Vec<KafkaMetricRow>, u
         warn!(
             "Dropped {dropped_series} remote-write series with no ingestable samples (native histograms are not yet supported)"
         );
+    }
+
+    // Stale markers are routine, so this is counted (for volume visibility) but
+    // not warned about, unlike the dropped-series case above.
+    if dropped_samples > 0 {
+        counter!("capture_metrics_remote_write_dropped_samples").increment(dropped_samples);
     }
 
     (rows, timestamps_overridden)

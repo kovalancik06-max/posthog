@@ -216,6 +216,45 @@ fn skips_series_without_metric_name() {
     assert!(rows.is_empty());
 }
 
+/// Prometheus marks a series stale with a specific NaN payload
+/// (`0x7ff0000000000002`) and remote-write forwards it. It must not become a
+/// metric value: NaN survives the storage `ifNull` and corrupts rate/aggregate
+/// queries. Non-finite samples are dropped before a row is built.
+#[test]
+fn drops_stale_marker_nan_samples() {
+    const STALE_NAN_BITS: u64 = 0x7ff0000000000002;
+    let req = WriteRequest {
+        timeseries: vec![series(
+            vec![
+                label("__name__", "http_requests_total"),
+                label("job", "api"),
+            ],
+            vec![
+                Sample {
+                    value: 7.0,
+                    timestamp: now_ms(),
+                },
+                Sample {
+                    value: f64::from_bits(STALE_NAN_BITS),
+                    timestamp: now_ms() + 1,
+                },
+                Sample {
+                    value: f64::INFINITY,
+                    timestamp: now_ms() + 2,
+                },
+            ],
+        )],
+        metadata: vec![],
+    };
+
+    let (rows, _) = write_request_to_kafka_rows(req);
+
+    // Only the finite sample survives; the stale marker and the infinity are dropped.
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, 7.0);
+    assert!(rows.iter().all(|r| r.value.is_finite()));
+}
+
 #[test]
 fn snappy_round_trip_decodes_and_maps() {
     let req = WriteRequest {
