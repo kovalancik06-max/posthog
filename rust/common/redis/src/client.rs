@@ -1,9 +1,11 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::{AsyncCommands, Cmd, RedisError, RedisFuture, RedisResult, Value};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::pipeline::{PipelineCommand, PipelineResult};
 use crate::{Client, CompressionConfig, CustomRedisError, RedisValueFormat};
@@ -14,10 +16,114 @@ const ERR_RAWBYTES_SET: &str =
     "RawBytes format not supported in set_with_format, use set_raw_bytes instead";
 
 #[derive(Clone)]
-pub struct RedisClient<C = MultiplexedConnection> {
+pub struct RedisClient<C = HealableConnection> {
     connection: C,
     compression: CompressionConfig,
     format: RedisValueFormat,
+}
+
+/// Connection-level hook behind [`Client::heal`]. `HealableConnection`
+/// rebuilds on demand; connections that heal themselves (or have nothing to
+/// heal) use a no-op.
+pub trait HealHook {
+    fn heal(&self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+/// The default connection: a `MultiplexedConnection` plus an explicit,
+/// caller-driven rebuild behind [`Client::heal`].
+#[derive(Clone)]
+pub struct HealableConnection {
+    /// Shared across clones so a `heal()` on any handle repairs all of them.
+    /// `MultiplexedConnection` does not reconnect after its TCP connection
+    /// dies; `heal()` swaps in a rebuilt one.
+    connection: Arc<ArcSwap<MultiplexedConnection>>,
+    /// Connection info retained so `heal()` can rebuild.
+    client: redis::Client,
+    response_timeout: Option<Duration>,
+    connection_timeout: Option<Duration>,
+    /// Serializes heal attempts and carries the last-attempt time for the
+    /// cooldown, so an error burst cannot stampede reconnects.
+    heal_state: Arc<tokio::sync::Mutex<Instant>>,
+}
+
+/// Minimum time between reconnect attempts (see `RedisClient::heal_connection`).
+const HEAL_COOLDOWN: Duration = Duration::from_secs(5);
+
+impl ConnectionLike for HealableConnection {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+        Box::pin(async move { self.conn().req_packed_command(cmd).await })
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>> {
+        Box::pin(async move { self.conn().req_packed_commands(cmd, offset, count).await })
+    }
+
+    fn get_db(&self) -> i64 {
+        self.client.get_connection_info().redis.db
+    }
+}
+
+impl HealHook for HealableConnection {
+    async fn heal(&self) {
+        self.heal_connection().await;
+    }
+}
+
+impl HealableConnection {
+    /// Current connection handle. Cheap: one atomic load plus a
+    /// `MultiplexedConnection` clone (an mpsc sender clone).
+    fn conn(&self) -> MultiplexedConnection {
+        self.connection.load().as_ref().clone()
+    }
+
+    /// Rebuild the underlying connection after it has died.
+    ///
+    /// `MultiplexedConnection` never reconnects on its own: once its TCP
+    /// connection drops (Redis failover, node replacement), every command
+    /// errors forever. Callers that detect an unrecoverable error
+    /// (`CustomRedisError::is_unrecoverable_error`) call this to swap in a
+    /// fresh connection; all clones of this client share the swap. Attempts
+    /// are serialized and rate-limited by `HEAL_COOLDOWN`, and a failed
+    /// attempt just waits for the next caller -- the client keeps failing
+    /// open in the meantime, exactly as it would without healing.
+    pub async fn heal_connection(&self) {
+        let mut last_attempt = self.heal_state.lock().await;
+        if last_attempt.elapsed() < HEAL_COOLDOWN {
+            return;
+        }
+        *last_attempt = Instant::now();
+
+        let mut config = redis::AsyncConnectionConfig::new();
+        if let Some(timeout) = self.response_timeout {
+            config = config.set_response_timeout(timeout);
+        }
+        if let Some(timeout) = self.connection_timeout {
+            config = config.set_connection_timeout(timeout);
+        }
+
+        match self
+            .client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
+        {
+            Ok(connection) => {
+                self.connection.store(Arc::new(connection));
+                info!("Redis connection healed after unrecoverable error");
+            }
+            Err(e) => {
+                warn!(error = %e, "Redis heal attempt failed; will retry after cooldown");
+            }
+        }
+    }
+}
+
+impl HealHook for SelfHealingConnection {
+    async fn heal(&self) {}
 }
 
 /// `RedisClient` backed by [`SelfHealingConnection`], which re-establishes its
@@ -376,6 +482,12 @@ impl SelfHealingRedisClient {
 }
 
 impl RedisClient {
+    /// Delegate kept for callers that hold a concrete client rather than
+    /// `dyn Client`; see [`HealableConnection::heal_connection`].
+    pub async fn heal_connection(&self) {
+        self.connection.heal_connection().await;
+    }
+
     /// Create a new RedisClient with default settings
     ///
     /// Defaults:
@@ -469,8 +581,22 @@ impl RedisClient {
         let client = redis::Client::open(addr)?;
 
         // Validate that Duration::ZERO is not passed - use None instead
-        validate_timeout(response_timeout, "response")?;
-        validate_timeout(connection_timeout, "connection")?;
+        if let Some(timeout) = response_timeout {
+            if timeout.is_zero() {
+                return Err(CustomRedisError::InvalidConfiguration(
+                    "Redis response timeout cannot be Duration::ZERO - use None for no timeout"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(timeout) = connection_timeout {
+            if timeout.is_zero() {
+                return Err(CustomRedisError::InvalidConfiguration(
+                    "Redis connection timeout cannot be Duration::ZERO - use None for no timeout"
+                        .to_string(),
+                ));
+            }
+        }
 
         // Use Redis native timeout configuration
         // None means no timeout (blocks indefinitely)
@@ -489,7 +615,13 @@ impl RedisClient {
             .await?;
 
         Ok(RedisClient {
-            connection,
+            connection: HealableConnection {
+                connection: Arc::new(ArcSwap::from_pointee(connection)),
+                client,
+                response_timeout,
+                connection_timeout,
+                heal_state: Arc::new(tokio::sync::Mutex::new(Instant::now() - HEAL_COOLDOWN)),
+            },
             compression,
             format,
         })
@@ -590,7 +722,11 @@ impl<C: ConnectionLike + Clone + Send + Sync> RedisClient<C> {
 }
 
 #[async_trait]
-impl<C: ConnectionLike + Clone + Send + Sync> Client for RedisClient<C> {
+impl<C: ConnectionLike + Clone + Send + Sync + HealHook> Client for RedisClient<C> {
+    async fn heal(&self) {
+        self.connection.heal().await;
+    }
+
     async fn zrangebyscore(
         &self,
         k: String,
