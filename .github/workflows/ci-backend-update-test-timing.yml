@@ -215,10 +215,26 @@ jobs:
               run: |
                   # Process each segment separately with migration tax correction, then merge.
                   # Core, Temporal, and Products use JUnit for precise carrier detection.
-                  uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/core_durations \
-                      --segment Core --junit-dir junit_artifacts
-                  uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/temporal_durations \
-                      --segment Temporal --junit-dir junit_artifacts
+                  # Scope Core and Temporal to the nodeids this run's JUnit saw run. Every shard
+                  # restores the merged union and refreshes only its own slice, so without scoping
+                  # a deleted or renamed test rides every refresh and never leaves these files,
+                  # and the union merge below keeps inflating sharding budgets with dead nodeids.
+                  # --scope-to-junit hard-fails when JUnit artifacts are missing, so retry
+                  # unscoped to keep the existing tolerate-missing-JUnit behavior.
+                  if ! uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/core_durations \
+                      --segment Core --junit-dir junit_artifacts --scope-to-junit; then
+                      echo "::warning::Scoped Core durations failed, retrying unscoped"
+                      uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/core_durations \
+                          --segment Core --junit-dir junit_artifacts
+                  fi
+                  if ! uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/temporal_durations \
+                      --segment Temporal --junit-dir junit_artifacts --scope-to-junit; then
+                      echo "::warning::Scoped Temporal durations failed, retrying unscoped"
+                      uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/temporal_durations \
+                          --segment Temporal --junit-dir junit_artifacts
+                  fi
+                  # Products has its own guarded scoping inside the script (only scopes when the
+                  # JUnit shard set is complete), so no flag here.
                   uv run .github/scripts/optimize_test_durations.py timing_artifacts /tmp/products_durations \
                       --segment Products --junit-dir junit_artifacts
 
