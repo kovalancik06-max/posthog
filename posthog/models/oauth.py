@@ -190,6 +190,10 @@ class OAuthApplication(ModelActivityMixin, AbstractApplication):  # type: ignore
         verbose_name="Is CIMD client",
         help_text="True if this client was registered via Client ID Metadata Document (CIMD)",
     )
+    # Legacy copy of the CIMD identifier: since migration 1312 the client_id column stores
+    # the metadata URL and is canonical. Still written in sync so a rollback keeps resolving
+    # CIMD clients; the only readers are effective_client_id and find_cimd_application, both
+    # as fallbacks. Dropped together with those fallbacks once the rollback window closes.
     cimd_metadata_url: models.URLField = models.URLField(
         max_length=2048,
         null=True,
@@ -318,14 +322,16 @@ class OAuthApplication(ModelActivityMixin, AbstractApplication):  # type: ignore
     def effective_client_id(self) -> str:
         """The identifier this client uses for itself on the wire.
 
-        For a CIMD client that is its metadata URL, which is what the client sends and what it
-        names itself by in a signed assertion; the ``client_id`` column holds an opaque value
-        generated at registration. For every other client the two are the same.
+        For a CIMD client that is its metadata URL, which since migration 1312 is also what
+        the ``client_id`` column stores, so this is normally just ``client_id``. The
+        ``cimd_metadata_url`` fallback covers a row written by pre-backfill code (a rollback
+        window) whose ``client_id`` still holds a generated value; it goes away when the
+        legacy column is dropped.
 
         Gated on ``is_cimd_client`` so a stray ``cimd_metadata_url`` on a non-CIMD app cannot
         change which identifier an assertion's ``iss``/``sub`` are checked against.
         """
-        if self.is_cimd_client and self.cimd_metadata_url:
+        if self.is_cimd_client and self.cimd_metadata_url and not self.client_id.startswith("https://"):
             return self.cimd_metadata_url
         return self.client_id
 
@@ -889,7 +895,7 @@ def generate_random_token_cimd_verification() -> str:
 # unparseable-input branch. Issuance validates and normalizes before storing (see
 # `CIMDVerificationTokenCreateSerializer` in posthog/api/cimd_verification_token.py), so no
 # stored `CIMDVerificationToken.cimd_url` can ever equal this — it exists only to give the
-# refresh path (which normalizes `OAuthApplication.cimd_metadata_url` read straight from the
+# refresh path (which normalizes the app's stored CIMD URL read straight from the
 # database, unrevalidated) a value to compare against instead of raising.
 UNNORMALIZABLE_CIMD_URL = "\x00unnormalizable"
 
@@ -1077,11 +1083,11 @@ def _block_cimd_url_on_application_delete(sender, instance: OAuthApplication, **
     # Auto-blocklist a CIMD URL when its app is deleted, so a metadata refresh
     # can't immediately recreate the same partner. Admin can explicitly
     # unblock via unblock_cimd_url if they want to allow re-registration.
-    if not (instance.is_cimd_client and instance.cimd_metadata_url):
+    if not instance.is_cimd_client:
         return
     from posthog.api.oauth.cimd import block_cimd_url
 
     block_cimd_url(
-        instance.cimd_metadata_url,
+        instance.effective_client_id,
         reason=f"Auto-blocked on deletion of OAuthApplication {instance.pk}",
     )

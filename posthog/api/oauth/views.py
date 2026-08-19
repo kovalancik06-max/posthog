@@ -101,7 +101,7 @@ EXTENDED_ACCESS_TOKEN_EXPIRE_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 # Clients for which we must NOT issue refresh tokens. The token response will omit
 # "refresh_token" and no OAuthRefreshToken row will be created. Entries are matched
-# against the app's cimd_metadata_url for CIMD clients, and against client_id otherwise.
+# against the app's effective_client_id (the metadata URL for CIMD clients).
 CLIENT_IDS_WITHOUT_REFRESH_TOKEN: frozenset[str] = frozenset(
     {
         # PostHog Wizard CLI (CIMD) — short-lived auth, no persistent session needed.
@@ -192,7 +192,7 @@ def _oauth_app_event_properties(application: OAuthApplication) -> dict:
         "registration_type": _registration_type(application),
         "is_verified": application.is_verified,
         "is_first_party": application.is_first_party,
-        **({"cimd_url": application.cimd_metadata_url} if application.is_cimd_client else {}),
+        **({"cimd_url": application.effective_client_id} if application.is_cimd_client else {}),
     }
 
 
@@ -370,16 +370,9 @@ class OAuthValidator(OAuth2Validator):
         if self._get_impersonator_id(request) is not None:
             return True
 
-        # CIMD clients expose their canonical id via cimd_metadata_url (the model's
-        # client_id is an auto-generated UUID for those). Gate on is_cimd_client so
-        # a stray cimd_metadata_url on a non-CIMD app can't flip the behavior.
         client_key: str | None = None
-        if not hasattr(request, "client") or not request.client:
-            client_key = None
-        elif getattr(request.client, "is_cimd_client", False):
-            client_key = getattr(request.client, "cimd_metadata_url", None)
-        else:
-            client_key = getattr(request.client, "client_id", None)
+        if hasattr(request, "client") and request.client:
+            client_key = getattr(request.client, "effective_client_id", None)
         return bool(client_key and client_key in CLIENT_IDS_WITHOUT_REFRESH_TOKEN)
 
     def _load_application(self, client_id, request):
@@ -449,8 +442,8 @@ class OAuthValidator(OAuth2Validator):
         app = self._credentialless_cimd_private_key_jwt_client(request)
         if app is None:
             return False
-        if app.cimd_metadata_url:
-            self._enqueue_cimd_metadata_refresh(app.cimd_metadata_url, app.client_id)
+        if app.is_cimd_client:
+            self._enqueue_cimd_metadata_refresh(app.effective_client_id, app.client_id)
         return True
 
     def _credentialless_cimd_private_key_jwt_client(self, request) -> OAuthApplication | None:
@@ -493,13 +486,13 @@ class OAuthValidator(OAuth2Validator):
         return super().authenticate_client(request, *args, **kwargs)
 
     @staticmethod
-    def _enqueue_cimd_metadata_refresh(cimd_metadata_url: str, client_id: str) -> None:
+    def _enqueue_cimd_metadata_refresh(url: str, client_id: str) -> None:
         """Token and refresh exchanges never pass through validate_client_id, which is
         where a CIMD document is normally re-read, so a client living on refresh grants
         alone would otherwise keep a stale auth method or key source forever.
         Best-effort: a broker outage must not fail an otherwise valid exchange."""
         try:
-            enqueue_cimd_refresh_if_stale(cimd_metadata_url)
+            enqueue_cimd_refresh_if_stale(url)
         except Exception as e:
             logger.warning(
                 "oauth_cimd_refresh_enqueue_error",
@@ -528,8 +521,8 @@ class OAuthValidator(OAuth2Validator):
         if app is None or not app.jwks_uri:
             return False
 
-        if app.is_cimd_client and app.cimd_metadata_url:
-            self._enqueue_cimd_metadata_refresh(app.cimd_metadata_url, assertion.client_id)
+        if app.is_cimd_client:
+            self._enqueue_cimd_metadata_refresh(app.effective_client_id, assertion.client_id)
 
         try:
             verify_client_assertion(

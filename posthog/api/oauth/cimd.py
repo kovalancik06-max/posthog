@@ -769,7 +769,15 @@ def _update_cimd_application(
 
     # Re-evaluate verification on every refresh so a rotated/removed token
     # unlinks the app on the next fetch.
-    verification = _resolve_verification_token(metadata, app.cimd_metadata_url or "", capture_ph_event=capture_ph_event)
+    # effective_client_id falls back to the generated client_id for a degenerate row with
+    # no stored URL; verification must see that as a missing URL (its own rejection reason,
+    # kept out of the copied-token url_mismatch metric) rather than as a mismatching one.
+    stored_url = app.effective_client_id
+    verification = _resolve_verification_token(
+        metadata,
+        stored_url if stored_url.startswith("https://") else "",
+        capture_ph_event=capture_ph_event,
+    )
     new_org = verification.organization if verification else None
     update_fields = [
         "name",
@@ -800,7 +808,7 @@ def _update_cimd_application(
         app.full_clean()
         app.save(update_fields=update_fields)
     except ValidationError as e:
-        logger.warning("cimd_update_validation_failed", url=app.cimd_metadata_url, error=str(e))
+        logger.warning("cimd_update_validation_failed", url=app.effective_client_id, error=str(e))
         capture_exception(e)
         # Refresh from DB so we don't return a mutated-but-unsaved object
         app.refresh_from_db()
@@ -817,10 +825,10 @@ def _update_cimd_application(
         # just buried in the generic refresh event.
         if old_org_id != new_org_id:
             capture_ph_event(
-                distinct_id=app.cimd_metadata_url or str(app.pk),
+                distinct_id=app.effective_client_id,
                 event="cimd_application_org_changed",
                 properties={
-                    "cimd_url": app.cimd_metadata_url,
+                    "cimd_url": app.effective_client_id,
                     "app_id": str(app.pk),
                     "old_organization_id": str(old_org_id) if old_org_id else None,
                     "new_organization_id": str(new_org_id) if new_org_id else None,
@@ -1115,10 +1123,10 @@ def apply_provisioning_defaults(app: OAuthApplication) -> OAuthApplication:
     # A partner appearing without an admin creating it is the event worth watching for abuse.
     # Only the promotion reaches here, so it fires on the transition and nowhere else.
     posthoganalytics.capture(
-        distinct_id=app.cimd_metadata_url or str(app.pk),
+        distinct_id=app.effective_client_id,
         event="cimd_provisioning_partner_registered",
         properties={
-            "cimd_url": app.cimd_metadata_url,
+            "cimd_url": app.effective_client_id,
             "client_name": app.name,
             "app_id": str(app.pk),
             "partner_tier": app.partner_tier,

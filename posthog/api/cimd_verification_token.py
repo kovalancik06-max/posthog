@@ -276,13 +276,11 @@ class CIMDVerificationTokenViewSet(
         # revoke-confirm UX ("partners using this token will no longer be
         # recognized") without touching apps that have a different linking
         # token.
-        for url in OAuthApplication.objects.filter(
+        for app in OAuthApplication.objects.filter(
             is_cimd_client=True,
             organization_id=org_id,
-            cimd_metadata_url__isnull=False,
-        ).values_list("cimd_metadata_url", flat=True):
-            if url:
-                cache.delete(_cache_key(url))
+        ).only("client_id", "cimd_metadata_url", "is_cimd_client"):
+            cache.delete(_cache_key(app.effective_client_id))
 
         request = self.request
         log_activity(
