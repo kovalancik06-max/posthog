@@ -65,11 +65,11 @@ describe("PostHogObjectPage", () => {
     expect(
       screen.getByText("Referenced 2 times in this task"),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Copy reference" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy ID" }));
     expect(writeText).toHaveBeenCalledWith("new-checkout-flow");
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Reference copied" }),
+        screen.getByRole("button", { name: "ID copied" }),
       ).toBeInTheDocument(),
     );
   });
