@@ -4,6 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 import { PostHogObjectPage } from "./PostHogObjectPage";
 
 const writeText = vi.fn().mockResolvedValue(undefined);
+const useEvidenceUrl = vi.hoisted(() =>
+  vi.fn(() => "https://us.posthog.com/project/2/feature_flags/42"),
+);
 
 vi.mock("@posthog/ui/hooks/useAuthenticatedQuery", () => ({
   useAuthenticatedQuery: () => ({
@@ -12,13 +15,24 @@ vi.mock("@posthog/ui/hooks/useAuthenticatedQuery", () => ({
     data: {
       title: "new-checkout-flow",
       detail: "Enabled",
+      resolvedId: "42",
       facts: ["100% rollout", "Used by 1 experiment"],
+      sections: [
+        {
+          title: "Configuration",
+          fields: [
+            { label: "Type", value: "Boolean" },
+            { label: "Release conditions", value: "All users" },
+          ],
+        },
+      ],
     },
   }),
 }));
 
 vi.mock("@posthog/ui/features/editor/components/EvidenceRefChip", () => ({
-  useEvidenceUrl: () => "https://us.posthog.com/project/2/feature_flags/42",
+  useEvidenceUrl,
+  EvidenceSparkline: () => null,
 }));
 
 describe("PostHogObjectPage", () => {
@@ -44,6 +58,10 @@ describe("PostHogObjectPage", () => {
 
     expect(screen.getAllByText("new-checkout-flow")).toHaveLength(2);
     expect(screen.getByText("100% rollout")).toBeInTheDocument();
+    expect(useEvidenceUrl).toHaveBeenLastCalledWith("flag", "42");
+    expect(screen.getByText("Configuration")).toBeInTheDocument();
+    expect(screen.getByText("Release conditions")).toBeInTheDocument();
+    expect(screen.getByText("All users")).toBeInTheDocument();
     expect(
       screen.getByText("Referenced 2 times in this task"),
     ).toBeInTheDocument();
