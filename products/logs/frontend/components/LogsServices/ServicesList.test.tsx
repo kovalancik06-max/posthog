@@ -78,13 +78,19 @@ describe('ServicesList', () => {
         expect(renderList().textContent).toContain('2,400 services, about 134 screens')
     })
 
-    it('requests the next page only when more rows exist past the loaded ones', () => {
+    it('requests the next page only near the end of the loaded rows, and only when more exist', () => {
+        // 30 rows: the ~20 rows rendered at the top reach within the 25-row
+        // threshold of the end. 2400 rows: they do not.
         const onLoadMore = jest.fn()
-        renderList(SERVICES.slice(0, 50), { hasMore: true, onLoadMore })
+        renderList(SERVICES.slice(0, 30), { hasMore: true, onLoadMore })
         expect(onLoadMore).toHaveBeenCalled()
 
         onLoadMore.mockClear()
-        renderList(SERVICES.slice(0, 50), { hasMore: false, onLoadMore })
+        renderList(SERVICES.slice(0, 30), { hasMore: false, onLoadMore })
+        expect(onLoadMore).not.toHaveBeenCalled()
+
+        onLoadMore.mockClear()
+        renderList(SERVICES, { hasMore: true, onLoadMore })
         expect(onLoadMore).not.toHaveBeenCalled()
     })
 })

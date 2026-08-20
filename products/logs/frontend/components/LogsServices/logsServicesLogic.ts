@@ -263,24 +263,20 @@ export const logsServicesLogic = kea<logsServicesLogicType>([
                     if (!values.currentTeamId || !current.hasMore) {
                         return current
                     }
-                    const requestedWith = {
-                        dateFrom: values.dateFrom,
-                        searchTerm: values.searchTerm,
-                        sorting: values.sorting,
-                    }
+                    const { dateFrom, searchTerm, sorting } = values
                     const response = await logsServicesCreate(String(values.currentTeamId), {
                         query: {
-                            dateRange: { date_from: requestedWith.dateFrom },
+                            dateRange: { date_from: dateFrom },
                             limit: SERVICES_REQUEST_LIMIT,
                             offset: current.services.length,
-                            ...orderParams(requestedWith.sorting),
-                            ...(requestedWith.searchTerm ? { serviceNameSearch: requestedWith.searchTerm } : {}),
+                            ...orderParams(sorting),
+                            ...(searchTerm ? { serviceNameSearch: searchTerm } : {}),
                         },
                     })
                     if (
-                        values.dateFrom !== requestedWith.dateFrom ||
-                        values.searchTerm !== requestedWith.searchTerm ||
-                        values.sorting !== requestedWith.sorting
+                        values.dateFrom !== dateFrom ||
+                        values.searchTerm !== searchTerm ||
+                        values.sorting !== sorting
                     ) {
                         // A filter or sort changed mid-flight; the fresh load owns the list now.
                         return values.servicesData
@@ -360,8 +356,13 @@ export const logsServicesLogic = kea<logsServicesLogicType>([
         setPage: ({ page }) => {
             actions.ensureSparklinesForPage()
             // v1's table pages through the accumulated rows; fetch the next
-            // server page when the user reaches the end of what's loaded.
-            if (page * SERVICES_PAGE_SIZE >= values.services.length && values.hasMoreServices) {
+            // server page when the user reaches the end of what's loaded. The
+            // loading guard stops rapid page turns double-fetching one offset.
+            if (
+                page * SERVICES_PAGE_SIZE >= values.services.length &&
+                values.hasMoreServices &&
+                !values.servicesDataLoading
+            ) {
                 actions.loadMoreServices()
             }
         },

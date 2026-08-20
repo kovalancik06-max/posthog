@@ -1,5 +1,4 @@
-import { useValues } from 'kea'
-import { CSSProperties, useMemo } from 'react'
+import { CSSProperties, useCallback, useMemo } from 'react'
 import { List } from 'react-window'
 
 import { IconShare } from '@posthog/icons'
@@ -10,7 +9,7 @@ import { SizeProps } from 'lib/components/AutoSizer/AutoSizer'
 import { cn } from 'lib/utils/css-classes'
 import { humanFriendlyLargeNumber, humanFriendlyNumber } from 'lib/utils/numbers'
 
-import { virtualizedLogsListLogic } from 'products/logs/frontend/components/VirtualizedLogsList/virtualizedLogsListLogic'
+import { shouldLoadMoreRows } from 'products/logs/frontend/components/VirtualizedLogsList/virtualizedLogsListLogic'
 
 import { NO_SERVICE_LABEL, ServiceRow } from './logsServicesLogic'
 import { copyServiceDeepLink, serviceViewerUrl } from './serviceViewerUrl'
@@ -20,6 +19,9 @@ const ROW_HEIGHT = 30
 // `h-7` classes that actually size the subtitle and the header.
 const SUBTITLE_HEIGHT = 24
 const HEADER_HEIGHT = 28
+// Must stay below SERVICES_REQUEST_LIMIT, or every page-load immediately
+// triggers the next fetch regardless of scroll position.
+const SCROLL_THRESHOLD = 25
 
 /** Shared by the header and every row so the columns line up either side of the scroller. */
 const COLUMN_TEMPLATE = 'grid grid-cols-[minmax(0,1fr)_6rem_5rem_12rem] items-center gap-2'
@@ -48,7 +50,14 @@ export function ServicesList({
     searchTerm,
 }: ServicesListProps): JSX.Element {
     const rowProps = useMemo(() => ({ services }), [services])
-    const { shouldLoadMore } = useValues(virtualizedLogsListLogic({ id: 'logs-services-list' }))
+    const handleRowsRendered = useCallback(
+        (_: { startIndex: number; stopIndex: number }, allRows: { startIndex: number; stopIndex: number }): void => {
+            if (shouldLoadMoreRows(allRows.stopIndex, services.length, hasMore, loading, SCROLL_THRESHOLD)) {
+                onLoadMore()
+            }
+        },
+        [services.length, hasMore, loading, onLoadMore]
+    )
 
     if (loading && services.length === 0) {
         return (
@@ -91,11 +100,7 @@ export function ServicesList({
                             overscanCount={5}
                             rowComponent={ServicesListRow}
                             rowProps={rowProps}
-                            onRowsRendered={(_, allRows) => {
-                                if (shouldLoadMore(allRows.stopIndex, services.length, hasMore, loading)) {
-                                    onLoadMore()
-                                }
-                            }}
+                            onRowsRendered={handleRowsRendered}
                         />
                     </div>
                 )

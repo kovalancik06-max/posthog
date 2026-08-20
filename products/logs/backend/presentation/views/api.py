@@ -25,7 +25,6 @@ from posthog.api.mixins import PydanticModelMixin
 from posthog.api.property_value_metrics import PROPERTY_VALUES_DURATION
 from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.clickhouse.query_tagging import Feature, Product, tag_queries
-from posthog.dataclasses import frozen
 from posthog.event_usage import get_request_analytics_properties, report_user_action
 from posthog.hogql_queries.query_runner import ExecutionMode
 from posthog.hogql_queries.utils.time_sliced_query import time_sliced_results
@@ -73,6 +72,7 @@ from products.logs.backend.services_query_runner import (
     SERVICES_MAX_PAGE_LIMIT,
     SERVICES_ORDER_DIRECTIONS,
     SERVICES_ORDER_EXPRS,
+    ServicesPageParams,
     ServicesQueryRunner,
 )
 from products.logs.backend.sparkline_query_runner import SparklineQueryRunner
@@ -569,9 +569,9 @@ class _LogsServicesBodySerializer(serializers.Serializer):
     )
     limit = serializers.IntegerField(
         required=False,
-        default=100,
+        default=SERVICES_DEFAULT_PAGE_LIMIT,
         min_value=1,
-        max_value=1000,
+        max_value=SERVICES_MAX_PAGE_LIMIT,
         help_text="Number of service rows to return per page.",
     )
     offset = serializers.IntegerField(
@@ -585,13 +585,13 @@ class _LogsServicesBodySerializer(serializers.Serializer):
         ),
     )
     orderBy = serializers.ChoiceField(
-        choices=["log_count", "service_name", "error_rate"],
+        choices=list(SERVICES_ORDER_EXPRS),
         required=False,
         default="log_count",
         help_text="Column to order service rows by, applied before pagination.",
     )
     orderDirection = serializers.ChoiceField(
-        choices=["asc", "desc"],
+        choices=list(SERVICES_ORDER_DIRECTIONS),
         required=False,
         default="desc",
         help_text="Order direction. The default pairs with orderBy=log_count to return the highest-volume services first.",
@@ -600,14 +600,6 @@ class _LogsServicesBodySerializer(serializers.Serializer):
 
 class _LogsServicesRequestSerializer(serializers.Serializer):
     query = _LogsServicesBodySerializer(help_text="The services aggregation query to execute.")
-
-
-@frozen
-class _ServicesPageParams:
-    limit: int
-    offset: int
-    order_by: str
-    order_direction: str
 
 
 class _LogEntrySerializer(serializers.Serializer):
@@ -765,7 +757,8 @@ class _LogsServicesResponseSerializer(serializers.Serializer):
     total_services = serializers.IntegerField(
         help_text=(
             "True distinct service count for the window and filters, unaffected by pagination "
-            "or the 10000-service cap. Greater than the length of `services` when more pages exist."
+            "or the 10000-service cap. Greater than the length of `services` when more pages exist. "
+            "Zero when the requested offset is at or past the reachability cap, where no page can be computed."
         ),
     )
     hasMore = serializers.BooleanField(
@@ -1228,8 +1221,9 @@ class LogsViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.ViewSet):
             raise ParseError("query must be an object")
 
     @staticmethod
-    def _services_page_params(query_data: dict) -> "_ServicesPageParams":
-        """Pagination and ordering params for the services action, validated against the body serializer's bounds."""
+    def _services_page_params(query_data: dict) -> ServicesPageParams:
+        """Pagination and ordering params for the services action. The bounds mirror the body serializer's
+        declared fields; the view parses the body by hand, matching the endpoint's convention."""
         try:
             limit = int(query_data.get("limit", SERVICES_DEFAULT_PAGE_LIMIT))
             offset = int(query_data.get("offset", 0))
@@ -1245,7 +1239,7 @@ class LogsViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.ViewSet):
         order_direction = query_data.get("orderDirection") or "desc"
         if order_direction not in SERVICES_ORDER_DIRECTIONS:
             raise ParseError("orderDirection must be one of: asc, desc")
-        return _ServicesPageParams(limit=limit, offset=offset, order_by=order_by, order_direction=order_direction)
+        return ServicesPageParams(limit=limit, offset=offset, order_by=order_by, order_direction=order_direction)
 
     def _filtered_logs_query(self, query_data: dict) -> LogsQuery:
         """The shared date-range + filters subset of LogsQuery used by aggregation actions."""
@@ -1581,15 +1575,11 @@ class LogsViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.ViewSet):
             filterGroup=self._normalize_filter_group(query_data.get("filterGroup", None)),
         )
 
-        page_params = self._services_page_params(query_data)
         runner = ServicesQueryRunner(
             team=self.team,
             query=query,
             service_name_search=query_data.get("serviceNameSearch") or None,
-            limit=page_params.limit,
-            offset=page_params.offset,
-            order_by=page_params.order_by,
-            order_direction=page_params.order_direction,
+            page=self._services_page_params(query_data),
         )
         response = runner.run(
             ExecutionMode.CALCULATE_BLOCKING_ALWAYS,

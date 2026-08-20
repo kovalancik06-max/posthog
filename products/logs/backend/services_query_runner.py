@@ -10,6 +10,7 @@ from posthog.hogql.parser import parse_expr, parse_select
 from posthog.hogql.query import execute_hogql_query
 
 from posthog.clickhouse.client.connection import Workload
+from posthog.dataclasses import frozen
 from posthog.hogql_queries.query_runner import AnalyticsQueryRunner
 
 from products.logs.backend.logs_query_runner import LogsQueryResponse, LogsQueryRunnerMixin, ilike_pattern
@@ -190,6 +191,22 @@ SERVICES_ORDER_EXPRS = {
 SERVICES_ORDER_DIRECTIONS = ("asc", "desc")
 
 
+@frozen
+class ServicesPageParams:
+    limit: int = SERVICES_DEFAULT_PAGE_LIMIT
+    offset: int = 0
+    order_by: str = "log_count"
+    order_direction: str = "desc"
+
+    def __post_init__(self) -> None:
+        # The order values select SQL fragments, so fail closed here; range
+        # validation of limit/offset is the request boundary's job.
+        if self.order_by not in SERVICES_ORDER_EXPRS:
+            raise ValueError(f"Unsupported orderBy: {self.order_by}")
+        if self.order_direction not in SERVICES_ORDER_DIRECTIONS:
+            raise ValueError(f"Unsupported orderDirection: {self.order_direction}")
+
+
 class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunnerMixin):
     """Returns per-service aggregates (volume, error count, error rate) and sparkline data."""
 
@@ -200,28 +217,27 @@ class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunn
         self,
         *args: Any,
         service_name_search: str | None = None,
-        limit: int = SERVICES_DEFAULT_PAGE_LIMIT,
-        offset: int = 0,
-        order_by: str = "log_count",
-        order_direction: str = "desc",
+        page: ServicesPageParams | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
-        # None of these live on the query object, so they never reach the cache
-        # key. Safe only while the services endpoint runs
+        # Neither of these lives on the query object, so they never reach the
+        # cache key. Safe only while the services endpoint runs
         # CALCULATE_BLOCKING_ALWAYS; a move to any cached execution mode
         # requires them on LogsQuery instead.
         self.service_name_search = service_name_search.strip() if service_name_search else None
-        if order_by not in SERVICES_ORDER_EXPRS:
-            raise ValueError(f"Unsupported orderBy: {order_by}")
-        if order_direction not in SERVICES_ORDER_DIRECTIONS:
-            raise ValueError(f"Unsupported orderDirection: {order_direction}")
-        self.limit = max(1, min(limit, SERVICES_MAX_PAGE_LIMIT))
-        self.offset = max(0, offset)
-        self.order_by = order_by
-        self.order_direction = order_direction
+        self.page = page if page is not None else ServicesPageParams()
+
+    @property
+    def _effective_limit(self) -> int:
+        # SERVICES_LIMIT stays the hard ceiling on how deep pagination reaches.
+        return max(0, min(self.page.limit, SERVICES_LIMIT - self.page.offset))
 
     def _calculate(self) -> LogsQueryResponse:
+        if self._effective_limit == 0:
+            # An offset at or past the reachability ceiling can only return an
+            # empty page; skip the whole-window scan.
+            return LogsQueryResponse(results={"services": [], "sparkline": [], "total_services": 0, "hasMore": False})
         aggregates_response = execute_hogql_query(
             query_type="LogsQuery",
             query=self._aggregates_query(),
@@ -241,7 +257,7 @@ class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunn
         # time × service rows under the sparkline query's row LIMIT (which
         # truncates the most recent buckets first).
         top_service_names = (
-            [row[0] for row in aggregates_response.results[:SPARKLINE_SERVICES_LIMIT]] if self.offset == 0 else []
+            [row[0] for row in aggregates_response.results[:SPARKLINE_SERVICES_LIMIT]] if self.page.offset == 0 else []
         )
         sparkline_rows: list[Any] = []
         if top_service_names:
@@ -319,7 +335,7 @@ class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunn
         # The header summary describes the top services by volume, so it is
         # only computable when this page actually starts with them.
         summary = None
-        if self.offset == 0 and self.order_by == "log_count" and self.order_direction == "desc":
+        if self.page.offset == 0 and self.page.order_by == "log_count" and self.page.order_direction == "desc":
             top_n = min(5, len(services))
             top_share = round(sum(float(s["volume_share_pct"]) for s in services[:top_n]), 2) if services else 0.0
             summary = {
@@ -343,7 +359,7 @@ class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunn
             "total_services": total_services,
             # Rows past the SERVICES_LIMIT ceiling are unreachable, so stop
             # paginating there even when more services exist.
-            "hasMore": self.offset + len(services) < min(total_services, SERVICES_LIMIT),
+            "hasMore": self.page.offset + len(services) < min(total_services, SERVICES_LIMIT),
         }
         if summary is not None:
             results["summary"] = summary
@@ -393,9 +409,8 @@ class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunn
             """,
             placeholders={
                 "where": self._where_with_search,
-                # SERVICES_LIMIT stays the hard ceiling on how deep pagination reaches.
-                "limit": ast.Constant(value=max(0, min(self.limit, SERVICES_LIMIT - self.offset))),
-                "offset": ast.Constant(value=self.offset),
+                "limit": ast.Constant(value=self._effective_limit),
+                "offset": ast.Constant(value=self.page.offset),
             },
         )
         assert isinstance(query, ast.SelectQuery)
@@ -403,9 +418,9 @@ class ServicesQueryRunner(AnalyticsQueryRunner[LogsQueryResponse], LogsQueryRunn
         return query
 
     def _order_by_exprs(self) -> list[ast.OrderExpr]:
-        direction: Literal["ASC", "DESC"] = "ASC" if self.order_direction == "asc" else "DESC"
-        exprs = [ast.OrderExpr(expr=parse_expr(SERVICES_ORDER_EXPRS[self.order_by]), order=direction)]
-        if self.order_by != "service_name":
+        direction: Literal["ASC", "DESC"] = "ASC" if self.page.order_direction == "asc" else "DESC"
+        exprs = [ast.OrderExpr(expr=parse_expr(SERVICES_ORDER_EXPRS[self.page.order_by]), order=direction)]
+        if self.page.order_by != "service_name":
             # Stable tiebreak: OFFSET pagination over equal sort keys would
             # otherwise duplicate or skip rows across pages.
             exprs.append(ast.OrderExpr(expr=ast.Field(chain=["service_name"]), order="ASC"))
