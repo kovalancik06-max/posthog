@@ -31,8 +31,21 @@ describe('ServicesList', () => {
         initKeaTests()
     })
 
-    const renderList = (services: ServiceRow[] = SERVICES): HTMLElement =>
-        render(<ServicesList services={services} loading={false} searchTerm="" />).container
+    const renderList = (
+        services: ServiceRow[] = SERVICES,
+        props: Partial<Parameters<typeof ServicesList>[0]> = {}
+    ): HTMLElement =>
+        render(
+            <ServicesList
+                services={services}
+                totalServices={services.length}
+                loading={false}
+                hasMore={false}
+                onLoadMore={() => {}}
+                searchTerm=""
+                {...props}
+            />
+        ).container
 
     it('keeps the DOM bounded by the viewport, not by the number of services', () => {
         const rows = renderList().querySelectorAll('[data-attr="logs-services-row"]')
@@ -63,5 +76,15 @@ describe('ServicesList', () => {
 
     it('states how many services matched and how far they scroll', () => {
         expect(renderList().textContent).toContain('2,400 services, about 134 screens')
+    })
+
+    it('requests the next page only when more rows exist past the loaded ones', () => {
+        const onLoadMore = jest.fn()
+        renderList(SERVICES.slice(0, 50), { hasMore: true, onLoadMore })
+        expect(onLoadMore).toHaveBeenCalled()
+
+        onLoadMore.mockClear()
+        renderList(SERVICES.slice(0, 50), { hasMore: false, onLoadMore })
+        expect(onLoadMore).not.toHaveBeenCalled()
     })
 })

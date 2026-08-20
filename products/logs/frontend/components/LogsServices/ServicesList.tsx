@@ -1,3 +1,4 @@
+import { useValues } from 'kea'
 import { CSSProperties, useMemo } from 'react'
 import { List } from 'react-window'
 
@@ -8,6 +9,8 @@ import { AutoSizer } from 'lib/components/AutoSizer'
 import { SizeProps } from 'lib/components/AutoSizer/AutoSizer'
 import { cn } from 'lib/utils/css-classes'
 import { humanFriendlyLargeNumber, humanFriendlyNumber } from 'lib/utils/numbers'
+
+import { virtualizedLogsListLogic } from 'products/logs/frontend/components/VirtualizedLogsList/virtualizedLogsListLogic'
 
 import { NO_SERVICE_LABEL, ServiceRow } from './logsServicesLogic'
 import { copyServiceDeepLink, serviceViewerUrl } from './serviceViewerUrl'
@@ -23,17 +26,29 @@ const COLUMN_TEMPLATE = 'grid grid-cols-[minmax(0,1fr)_6rem_5rem_12rem] items-ce
 
 interface ServicesListProps {
     services: ServiceRow[]
+    /** True distinct-service count for the window, ahead of what has loaded so far. */
+    totalServices: number
     loading: boolean
+    hasMore: boolean
+    onLoadMore: () => void
     /** Both the empty state and the subtitle read differently for a search result than for the whole project. */
     searchTerm: string
 }
 
 /**
- * Every service in the project, in one scroller. The aggregates query costs the same whether
- * it returns 25 rows or all of them, because the LIMIT lands after the GROUP BY.
+ * One scroller over the project's services, loading rows in pages as the user
+ * approaches the end of what has loaded so far.
  */
-export function ServicesList({ services, loading, searchTerm }: ServicesListProps): JSX.Element {
+export function ServicesList({
+    services,
+    totalServices,
+    loading,
+    hasMore,
+    onLoadMore,
+    searchTerm,
+}: ServicesListProps): JSX.Element {
     const rowProps = useMemo(() => ({ services }), [services])
+    const { shouldLoadMore } = useValues(virtualizedLogsListLogic({ id: 'logs-services-list' }))
 
     if (loading && services.length === 0) {
         return (
@@ -65,7 +80,7 @@ export function ServicesList({ services, loading, searchTerm }: ServicesListProp
                         style={{ width }}
                     >
                         <div className="h-6 shrink-0 text-xs text-muted px-2">
-                            {densitySubtitle(services.length, screenCount(services.length, listHeight), !!searchTerm)}
+                            {densitySubtitle(totalServices, screenCount(totalServices, listHeight), !!searchTerm)}
                         </div>
                         <ServicesListHeader />
                         <List<ServicesListRowProps>
@@ -76,6 +91,11 @@ export function ServicesList({ services, loading, searchTerm }: ServicesListProp
                             overscanCount={5}
                             rowComponent={ServicesListRow}
                             rowProps={rowProps}
+                            onRowsRendered={(_, allRows) => {
+                                if (shouldLoadMore(allRows.stopIndex, services.length, hasMore, loading)) {
+                                    onLoadMore()
+                                }
+                            }}
                         />
                     </div>
                 )

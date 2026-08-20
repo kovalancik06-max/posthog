@@ -151,6 +151,7 @@ export function LogsServices(): JSX.Element {
         dateFrom,
         servicesSummary,
         totalServices,
+        hasMoreServices,
     } = useValues(logsServicesLogic)
     const { setDateFrom, setPage, setSearchTerm, setSorting } = useActions(logsServicesLogic)
     const { openLogsViewerModal } = useActions(logsViewerModalLogic)
@@ -299,10 +300,12 @@ export function LogsServices(): JSX.Element {
                     {servicesSummary.top_services_volume_share_pct.toFixed(1)}% of traffic in this window.
                 </LemonBanner>
             )}
-            {totalServices > services.length && (
+            {/* Rows load in pages as the table advances, so a shortfall only needs
+                disclosing once pagination has hit the backend's reachability cap. */}
+            {!hasMoreServices && totalServices > services.length && (
                 <LemonBanner type="info" className="mb-0">
-                    Showing the top {humanFriendlyNumber(services.length)} of {humanFriendlyNumber(totalServices)}{' '}
-                    {searchTerm ? 'matching services' : 'services'} by volume.{' '}
+                    Showing {humanFriendlyNumber(services.length)} of {humanFriendlyNumber(totalServices)}{' '}
+                    {searchTerm ? 'matching services' : 'services'}.{' '}
                     {searchTerm ? 'Refine your search to see the rest.' : 'Use search to find the rest.'}
                 </LemonBanner>
             )}
@@ -327,8 +330,8 @@ export function LogsServices(): JSX.Element {
             {/* The scene container is a fixed height, so this region scrolls. Without it the
                 table is squeezed and clips its own last rows and the pagination control. */}
             <div className="flex-1 min-h-0 overflow-y-auto">
-                {/* Pagination and sorting are controlled by the logic (which passes in the
-                    pre-sorted page slice) so it knows which rows are visible and can lazy-load
+                {/* Pagination and sorting are controlled by the logic (the server sorts and the
+                    logic accumulates pages) so it knows which rows are visible and can lazy-load
                     their sparklines; the backend only sparklines the top rows per request. */}
                 <LemonTable
                     columns={columns}

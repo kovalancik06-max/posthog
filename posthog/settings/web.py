@@ -900,6 +900,10 @@ SPECTACULAR_SETTINGS = {
         "LogsListWidgetTypeEnum": ["logs_list"],
         "ConversationsRecentTicketsWidgetTypeEnum": ["conversations_recent_tickets"],
         "OrderByEnum": ["latest", "earliest"],
+        "LogsServicesOrderByEnum": ["log_count", "service_name", "error_rate"],
+        "LogsServicesOrderDirectionEnum": ["asc", "desc"],
+        # Shared by error tracking and tracing; pinned so the logs services asc/desc set above does not hash-suffix it.
+        "OrderDirectionEnum": ["ASC", "DESC"],
         "PropertyGroupTypeEnum": ["cohort", "person", "group"],
         "ExistenceOperatorEnum": ["is_set", "is_not_set"],
         "TaskExecutionModeEnum": ["interactive", "background"],
